@@ -11,7 +11,7 @@ clipboard-win = "5.4"
 # 设备丢失并 panic 闪退，而 eframe 0.36 没有设备重建路径。见 main.rs 的注释。
 # 不启 default_fonts（省 Ubuntu+NotoEmoji ~15MB）：基础字体用内嵌 HACK，见 setup_fonts。
 eframe = { version = "0.36.1", default-features = false, features = ["glow"] }
-fontdue = "0.9"
+fontdue = { version = "0.9", features = ["std"] }
 portable-pty = "0.9"
 raw-window-handle = "0.6"
 rfd = "0.15"
@@ -54,6 +54,8 @@ strip = "symbols"
 panic = "unwind"
 
 [patch.crates-io]
+# fork: Font::from_shared + 字形按需解析（上游 eager parse CJK 常驻 ~127MB）。
+fontdue = { path = "vendor/fontdue-0.9.4" }
 getrandom = { path = "vendor/getrandom-0.4.3" }
 # 上游 0.26.0 bug：push_keyboard_mode 超深时误删 title_stack（空栈 remove(0) 直接 panic），
 # 触发场景：全屏 TUI 反复 push kitty 键盘模式 > TITLE_STACK_MAX_DEPTH。本地修正为删 keyboard_mode_stack。

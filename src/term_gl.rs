@@ -12,15 +12,12 @@
 //! 内存控制（实测驱动）：
 //! - 分页图集：单页 1024² RGBA ≈ 4MB，满页开新页渐进，不做整体清空重灌
 //!   （整体清空曾造成汉字输入 ~400ms 卡顿）。
-//! - 常驻字体链：fontdue::from_bytes 是全字形 eager 解析，CJK ~30K 字形
-//!   几何 ≈ +127MB/字体。首次建图集即整条链拉满（含汉字字符集，进程级
-//!   缓存 Arc 共享，多页签零重复解析）；首个缺字形不再中途补链 → 渲染/输入
-//!   永无卡顿峰值。代价：CJK 解析结果常驻内存（默认开，`preload_cjk=false` 可关）。
-//!   emoji/symbol 不进这条链：终端缺字形回落 egui galley，那里字体齐全。
-//!   `settings.preload_cjk=false` 可改为按需补链（省 ~127MB，首现汉字时一次性卡顿）。
+//! - 字体轮廓按需解析：vendor/fontdue-0.9.4 本地 fork 把上游的全量 eager parse
+//!   改成「首个用到的字形才 parse」，CJK ~127MB 常驻不再是必需；字节 Arc 与
+//!   已解析字形跨会话共享，多页签零重复。emoji/symbol 不进这条链：终端缺字形
+//!   回落 egui galley，那里字体齐全。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use eframe::egui;
@@ -41,18 +38,8 @@ const GLYPH_PAD: u32 = 1;
 type FontSource = (Arc<Vec<u8>>, u32);
 type FontCacheEntry = (Vec<FontSource>, u32, Vec<Arc<fontdue::Font>>);
 static FONT_CACHE: OnceLock<Mutex<Vec<FontCacheEntry>>> = OnceLock::new();
-// 全链 fontdue 解析（CJK）≈127MB/条（字体轮廓 eager 解析），且按物理字号
-// （px）各存一条：跨 DPI 拖动会换 px。只留当前一条：回切旧 DPI 需重解析一次，
-// 换来内存上限恒为一份（多留一条就是白吃 127MB）。
+// 每条只留 cmap + 已用字形，按物理字号存一条；跨 DPI 回切会重建，但缓存很轻。
 const FONT_CACHE_MAX: usize = 1;
-
-/// 汉字字符集是否常驻（config.json `preload_cjk`，启动时设一次，重启生效）。
-/// false 时只解析链首 HACK，首个缺字形（汉字）再由 GlyphAtlas 补链。
-static PRELOAD_CJK: AtomicBool = AtomicBool::new(true);
-
-pub fn set_preload_cjk(v: bool) {
-    PRELOAD_CJK.store(v, Ordering::Relaxed);
-}
 
 /// 进程级字体字节缓存：egui 的 FontData 是 Cow::Owned，`definitions().clone()`
 /// 会深拷贝整份字体，而 TermGpu::new 每次新页签都调一次 → 每页签白吃
@@ -82,21 +69,17 @@ fn cached_font_data(ctx: &egui::Context) -> Vec<FontSource> {
     guard.clone() // Arc clone，零拷贝
 }
 
-/// 解析 `sources[..take]` 中每个字体为 fontdue::Font（跳过失败项）。
-fn parse_fonts(sources: &[FontSource], px: f32, full: bool) -> Vec<Arc<fontdue::Font>> {
-    let take = if full {
-        sources.len()
-    } else {
-        1.min(sources.len())
-    };
+/// 解析字体链为 fontdue::Font（跳过失败项）；轮廓由 fork 版按需解析。
+fn parse_fonts(sources: &[FontSource], px: f32) -> Vec<Arc<fontdue::Font>> {
     let mut fonts: Vec<Arc<fontdue::Font>> = Vec::new();
-    for (data, index) in &sources[..take] {
+    for (data, index) in sources {
         let settings = fontdue::FontSettings {
             collection_index: *index,
             scale: px,
             load_substitutions: false,
         };
-        if let Ok(f) = fontdue::Font::from_bytes(data.as_slice(), settings) {
+        // fork 版 fontdue：Arc 共享字节、字形按需解析，不再全量 parse CJK。
+        if let Ok(f) = fontdue::Font::from_shared(data.clone(), settings) {
             fonts.push(Arc::new(f));
         }
     }
@@ -105,30 +88,16 @@ fn parse_fonts(sources: &[FontSource], px: f32, full: bool) -> Vec<Arc<fontdue::
 
 /// 从进程级缓存取（或解析后缓存）fontdue 解析结果。
 /// 命中条件：字体列表字节级全等 + 物理字号一致。
-///
-/// `full=false`：只解析链首（懒加载模式建图集时用）；缺字形时以 `full=true`
-/// 命中同一条目并就地升级为全链，多页签零重解析。
-fn cached_fonts(sources: &[FontSource], px: f32, full: bool) -> Vec<Arc<fontdue::Font>> {
+fn cached_fonts(sources: &[FontSource], px: f32) -> Vec<Arc<fontdue::Font>> {
     let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = cache.lock().unwrap();
     if let Some(idx) = guard
         .iter()
         .position(|(sources2, px2, _)| *px2 == px as u32 && sources2 == sources)
     {
-        let (_, _, fonts) = &guard[idx];
-        if !full || fonts.len() >= sources.len() {
-            return fonts.clone();
-        }
-        // full 但缓存只有链首（懒加载未完成）：全量解析并升级缓存条目。
-        let full_fonts = parse_fonts(sources, px, true);
-        guard[idx].2 = full_fonts.clone();
-        return full_fonts;
+        return guard[idx].2.clone();
     }
-    guard.push((
-        sources.to_vec(),
-        px as u32,
-        parse_fonts(sources, px, full),
-    ));
+    guard.push((sources.to_vec(), px as u32, parse_fonts(sources, px)));
     if guard.len() > FONT_CACHE_MAX {
         guard.remove(0);
     }
@@ -189,10 +158,6 @@ impl GlyphSlot {
 /// 字形纹理图集：动态 shelf 打包，按需光栅化。
 pub struct GlyphAtlas {
     fonts: Vec<Arc<fontdue::Font>>,
-    /// 懒加载源（全链字节）：缺字形时补全字体链用。
-    lazy_sources: Vec<FontSource>,
-    /// 懒加载已完成（或字体链本就单条）。标记后不再重复尝试。
-    lazy_done: bool,
     px: f32,
     ppp: f32,
     ascent_px: f32,
@@ -219,11 +184,7 @@ impl GlyphAtlas {
     /// `font_data`：(字体文件字节的 Arc，ttc 子索引)。解析失败的字体跳过。
     pub fn new(font_data: &[FontSource], font_size_pt: f32, ppp: f32) -> Self {
         let px = font_size_pt * ppp;
-        // 默认常驻：建图集即整条链拉满，进程级 FONT_CACHE Arc 复用，多页签零
-        // 重复解析、首字零卡顿，代价是 CJK ~127MB 常驻。关掉则先只解析 HACK，
-        // 留给 glyph() 在首现汉字时补链。
-        let preload = PRELOAD_CJK.load(Ordering::Relaxed);
-        let fonts = cached_fonts(font_data, px, preload);
+        let fonts = cached_fonts(font_data, px);
         let mut ascent_px = px * 0.8;
         let mut descent_px = -px * 0.2;
         if let Some(f) = fonts.first()
@@ -234,9 +195,6 @@ impl GlyphAtlas {
         }
         let mut atlas = Self {
             fonts,
-            lazy_sources: font_data.to_vec(),
-            // 常驻时无需补链；preload_cjk=false 时交给 glyph() 补链。
-            lazy_done: preload || font_data.len() <= 1,
             px,
             ppp,
             ascent_px,
@@ -300,15 +258,6 @@ impl GlyphAtlas {
         self.map.get(&ch).copied()
     }
 
-    /// 替换字体链（懒加载补全）。字体没变多则忽略；负缓存无效化：
-    /// 懒加载前缺失的字形可能已命中新字体，清空重试。
-    fn swap_fonts(&mut self, fonts: Vec<Arc<fontdue::Font>>) {
-        if fonts.len() <= self.fonts.len() {
-            return;
-        }
-        self.fonts = fonts;
-        self.map.retain(|_, s| s.w > 0.0);
-    }
 
     /// 基线相对格子顶部的偏移（逻辑点）：内容行高在 cell_h 内垂直居中，
     /// 与 egui 强制 line_height 的排版结果一致。
@@ -365,15 +314,6 @@ impl GlyphAtlas {
             }
             hit = Some(font.rasterize(ch, self.px));
             break;
-        }
-        // 懒加载：链首等宽字体缺该字形且全链未补 → 一次性补全字体链重试。
-        if hit.is_none() && !self.lazy_done && self.lazy_sources.len() > 1 {
-
-            self.lazy_done = true;
-            let px = self.px;
-            let full = cached_fonts(&self.lazy_sources, px, true);
-            self.swap_fonts(full);
-            return self.glyph(ch);
         }
         let slot = match hit {
             // 有字形无笔画（零宽/空白）：空槽即可
@@ -890,24 +830,20 @@ mod tests {
         assert_eq!(m.vertices[3].pos, Pos2::new(0.0, 20.0));
     }
 
-/// 缺字形行为：全链缺字形（如 😀 Hack/链路都不含）应得空槽（负缓存），
-    /// 调用方回落 galley 路径；版本号不变（单链无可补，不得反复尝试）。
-    /// 守住缺字形的空槽契约与「不重复触发」防抖。
+/// 缺字形（Hack 单链里的汉字）应得空槽并负缓存，版本号不变，调用方回落 galley。
     #[test]
     fn missing_glyph_empty_slot_no_retry() {
         let mut a = test_atlas(1.0);
-        assert!(a.lazy_done, "常驻加载：构造即完成补链语义（lazy_done=true）");
-        let s = a.glyph('\u{6C49}'); // 汉：Hack 无此字形
+        let s = a.glyph('\u{6C49}');
         assert_eq!(s.w, 0.0, "Hack 缺 CJK 字形应回落空槽");
         let v = a.version;
-        assert_eq!(a.glyph('\u{8BD5}').w, 0.0); // 试：仍空槽
-        assert_eq!(a.version, v, "补链后不得再重复触发（lazy_done 置位）");
+        assert_eq!(a.glyph('\u{8BD5}').w, 0.0);
+        assert_eq!(a.version, v, "负缓存命中不得重复尝试");
     }
 
-    /// `preload_cjk=false`：先只解析 HACK，首现汉字时补链并真的光栅化出字形。
-    /// 全局开关在断言前复原，避免其它并行测试踩到。
+    /// fork 版 fontdue 按需解析轮廓：汉字首次查询就能拿到可见字形。
     #[test]
-    fn lazy_mode_loads_cjk_on_first_missing_glyph() {
+    fn cjk_glyph_resolves_on_demand() {
         let Ok(cjk) = std::fs::read(r"C:\Windows\Fonts\simhei.ttf") else {
             return; // 非 Windows 无该字体，跳过
         };
@@ -915,15 +851,9 @@ mod tests {
             (Arc::new(epaint_default_fonts::HACK_REGULAR.to_vec()), 0),
             (Arc::new(cjk), 0),
         ];
-        PRELOAD_CJK.store(false, Ordering::Relaxed);
         let mut a = GlyphAtlas::new(&sources, 14.0, 1.0);
-        let before = a.lazy_done;
         let slot = a.glyph('\u{6C49}');
-        let after = a.lazy_done;
-        PRELOAD_CJK.store(true, Ordering::Relaxed);
-        assert!(!before, "懒加载模式不应一开始标记补链完成");
-        assert!(slot.w > 0.0 && slot.h > 0.0, "补链后汉字应有可见字形");
-        assert!(after, "补链只做一次");
+        assert!(slot.w > 0.0 && slot.h > 0.0, "按需解析后汉字应有可见字形");
     }
 
     /// 测试用字体源（HACK 单链）。

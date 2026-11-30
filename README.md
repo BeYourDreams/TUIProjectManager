@@ -109,8 +109,6 @@
 
 `settings.history_lines`：终端回看历史行数上限（100..=5000，默认 500）。每行 ≈ 32B/格，120 列时 500 行 ≈ 1.9MB/页签，按需调大（如 2000 ≈ 7.7MB）。
 
-`settings.preload_cjk`（默认 `true`，设置页「🔤 字体」，**重启生效**）：是否启动时把汉字字体全量解析进内存（≈127MB，首个汉字零等待）。改 `false` 后空闲内存降 ~127MB，代价是终端首次显示汉字时一次性解析约 300ms；旧配置缺该字段按 `true` 处理。
-
 `settings.tui_commands`：启动命令列表。**添加 / 改名 / 加载时都先按等价键判重**（去首尾空白与引号 → 取命令本身 → 取路径末段文件名 → 去 `.exe` → 小写），所以 `nvim`、`NVIM`、`nvim.exe`、`D:\Tools\nvim.EXE` 视为同一条，不会重复入列；输入框边输边标黄提示「已存在」，点添加时只在状态栏提示、不入列。配置里已有的重复项在加载时自动去重（保留首条），选中的 `tui_command` 归一到列表里真实存在的那条。
 
 `settings.notify_toast` / `settings.notify_flash`：提醒方式开关（默认都 true），设置页「🔔 提醒」区两个勾选框。「运行结束」（子进程真退出，权威）与「任务完成」（屏幕静默启发式）**共用这两个开关**；两个都关就只剩页签 ✅ 图标。系统通知首次弹之前会在 HKCU 注册一次 AppUserModelID（每进程只一次），关掉通知就一个 PowerShell 都不起。
@@ -123,7 +121,7 @@
 
 **opencode 供应商配置**：设置页第三个页签，写 `~/.config/opencode/opencode.json`（有 `opencode.jsonc` 时优先那个）。只 patch `provider` 子树里本程序管理的字段（`name` / `npm` / `options.baseURL` / `options.apiKey` / `models.<id>.name`），`$schema`、顶层 `model`、`disabled_providers`、模型项的 `limit` 等一律原样保留。文件带注释（JSONC）导致解析失败时**停用编辑并报错**，绝不覆写原文件。`baseURL` 用的是 opencode 自己的键名，与 pi 页签的 `baseUrl` 不同。
 
-字形图集（每页 1024² RGBA ≈ 4MB 内存 + 4MB 显存）由全进程共享：同一字体链与物理字号下所有页签共用一份位图与纹理，开第 2 个页签不再重复占用与重复光栅化，关掉最后一个页签即整体释放。字体、epi 字体图集本就是进程级的，多页签的额外开销只剩各页签自己的回看历史与帧缓冲。fontdue 解析缓存只留当前物理字号一份（跨 DPI 回切会重解析）；emoji/symbol 不进这条链，终端缺字形回落 egui 图集渲染。
+字体轮廓由 vendor/fontdue-0.9.4 按需解析（首个用到的字形才 parse，~127MB 不再常驻），解析缓存只留当前物理字号一份；emoji/symbol 不进这条链，终端缺字形回落 egui 图集渲染。
 
 渲染后端固定用 glow（OpenGL 3.3+），不再编进 wgpu：曾交给系统挑 wgpu（DX12 → Vulkan → GL），但装了 ToDesk 虚拟显示器的机器在远程会话/显示器热插拔时会设备丢失，egui-wgpu 拿不到 staging buffer 直接 panic 闪退，而 eframe 0.36 没有设备重建路径。启动时把实际 GL 版本号写进 `crash.log` 的 `[renderer]` 行，闪退复盘看它。
 

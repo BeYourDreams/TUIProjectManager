@@ -147,10 +147,6 @@ pub struct Settings {
     /// 终端回看历史行数上限（100..=5000）。默认 500。
     #[serde(default = "default_history_lines")]
     pub history_lines: u32,
-    /// 汉字字符集常驻：true=启动时全量解析 CJK 字体（~127MB，零首字卡顿）；
-    /// false=终端首现非 ASCII 字形时才补链（省 ~127MB，一次性 ~300ms）。重启生效。
-    #[serde(default = "default_true")]
-    pub preload_cjk: bool,
     /// 「检查更新」里 pi / opencode 的查找位置（**本机路径，不跨机器共用**）：
     /// 每项可以是 exe 完整路径（`D:\soft\TUIProjectManager\pi.exe`）或所在
     /// 目录（目录则同时试 `pi.exe` 与 `pi\pi.exe`）。启动时自动补齐本软件同级
@@ -212,8 +208,7 @@ impl Default for Settings {
             dark_mode: true,
             follow_system: false,
             history_lines: default_history_lines(),
-            preload_cjk: true,
-tool_paths: Vec::new(),
+            tool_paths: Vec::new(),
             tool_search_path: true,
             project_sort: ProjectSort::default(),
             show_hidden: false,
@@ -956,18 +951,6 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         assert!(old.notify_toast && old.notify_flash);
     }
 
-    /// 汉字常驻开关：默认 true；旧配置缺字段也必须是 true（老用户不被悄悄降配），
-    /// 显式 false 要能落盘并读回。
-    #[test]
-    fn settings_round_trip_preload_cjk() {
-        assert!(Settings::default().preload_cjk);
-        let old: Settings = serde_json::from_str(r#"{"tui_commands":["nvim"]}"#).unwrap();
-        assert!(old.preload_cjk);
-        let mut s = Settings::default();
-        s.preload_cjk = false;
-        let json = serde_json::to_string(&s).unwrap();
-        assert!(!serde_json::from_str::<Settings>(&json).unwrap().preload_cjk);
-    }
 
     /// 「✅ 判完成」的静默门槛：默认 3s；旧配置没这字段时也得是 3s（否则老用户
     /// 升级后门槛变成 0，屏幕一动就 🔄、✅ 永不亮）。手改出界的值夹回区间。
