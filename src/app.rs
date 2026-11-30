@@ -3987,6 +3987,8 @@ impl ClientApp {
         cc.egui_ctx
             .options_mut(|o| o.quit_shortcuts.clear());
         let mut config = config::load();
+        // 字体解析策略只在首帧建图集时定型，启动时从配置设一次即可。
+        crate::term_gl::set_preload_cjk(config.settings.preload_cjk);
         // 启动时把「本软件同级目录下的 pi / opencode」写进默认配置（路径由
         // current_exe 推得，各机器自用、不写死）；补了内容就顺手落盘一次。
         if fill_default_tool_paths(&mut config) {
@@ -6554,6 +6556,9 @@ match self.config.settings.project_sort {
         self.tab_state_section_ui(ui);
         ui.separator();
         ui.add_space(6.0);
+        self.font_section_ui(ui);
+        ui.separator();
+        ui.add_space(6.0);
         // 帧率设置已整体移除（曾可调 30 FPS）：持续高帧率重绘会干扰 Windows
         // 悬停激活窗口（焦点随鼠标）——30 FPS 输出中实测失效、10 FPS 正常（见
         // 921f062/0ae5904）。根治 = 去掉可调档，锁死 10 FPS（BUSY_FRAME_MS）。
@@ -6565,9 +6570,25 @@ match self.config.settings.project_sort {
         ui.label(RichText::new(format!("配置文件: {}", self.config_path.display())).weak());
     }
 
+    /// 字体内存开关：汉字字符集常驻 ~127MB vs 首现汉字一次性 ~300ms 补链。
+    ///
+    /// 图集在首帧成型，故勾选只影响下次启动。
+    fn font_section_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("🔤 字体").strong());
+        let mut preload = self.config.settings.preload_cjk;
+        if ui
+            .checkbox(&mut preload, "汉字字符集常驻")
+            .on_hover_text("开：零首字卡顿，多占 ~127MB；关：省内存，终端首现汉字时一次性解析约 300ms")
+            .changed()
+        {
+            self.config.settings.preload_cjk = preload;
+            self.save_config("字体设置已保存（重启生效）".to_string());
+        }
+    }
+
     /// 设置窗口「🪟 本窗口」区：说明怎么关、怎么挪、怎么恢复默认位置。
     ///
-    /// 单独画出来是因为浮层的操作没有页签那么自明（旧版它是常驻页签，关不掉也
+    /// 单独画出来是因为
     /// 拖不动，用户没有任何可期待的操作；现在能关能拖了，得告诉人去哪儿关）。
     fn window_section_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("🪟 本窗口").strong());
