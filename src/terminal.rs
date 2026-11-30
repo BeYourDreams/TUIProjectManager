@@ -940,6 +940,7 @@ pub fn show_terminal(
     status: &mut Option<String>,
     term_focused: &mut bool,
     wheel: &Wheel,
+    gpu_accel: bool,
 ) {
     let perf = perf_on();
     let perf_t0 = std::time::Instant::now();
@@ -963,14 +964,20 @@ pub fn show_terminal(
     if cell_w <= 0.0 || cell_h <= 0.0 {
         return;
     }
-    // ── GPU 字形批渲染：首次帧初始化；DPI/字号变化时改挂共享图集。失败则整格回落 galley。
-    match sess.gpu.as_mut() {
-        Some(g) => g.ensure_params(TERM_FONT_SIZE, ppp),
-        None => sess.gpu = TermGpu::new(ui.ctx(), TERM_FONT_SIZE, ppp),
-    }
+    // ── GPU 字形批渲染（设置开关）：关掉时释放本页签的图集句柄/网格，
+    // 最后一个页签关掉后共享图集与纹理也随之释放；逐格全走 galley。
+    let atlas_handle = if gpu_accel {
+        match sess.gpu.as_mut() {
+            Some(g) => g.ensure_params(TERM_FONT_SIZE, ppp),
+            None => sess.gpu = TermGpu::new(ui.ctx(), TERM_FONT_SIZE, ppp),
+        }
+        sess.gpu.as_ref().map(|g| g.atlas_handle())
+    } else {
+        sess.gpu = None;
+        None
+    };
     // 帧借用句柄（共享图集 Arc clone）：须活到本帧渲染块末尾，TermFrame 的
     // 锁就借它。第二个页签起挂的是同一份共享图集，不重复占内存/重复光栅化。
-    let atlas_handle = sess.gpu.as_ref().map(|g| g.atlas_handle());
     let avail = ui.available_size();
     let cols = ((avail.x / cell_w).floor().max(1.0)) as usize;
     let rows = ((avail.y / cell_h).floor().max(1.0)) as usize;

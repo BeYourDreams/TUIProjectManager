@@ -173,6 +173,10 @@ pub struct Settings {
     /// 调大 = 少谎报完成、✅ 更晚亮；调小 = ✅ 更快亮、更易误判。
     #[serde(default = "default_done_quiet_ms")]
     pub done_quiet_ms: u64,
+    /// 终端字形是否走共享纹理图集 + 顶点批渲染。默认关：逐格走 egui 排版，
+    /// 不建图集/纹理/mesh，内存更低（设置页可随时切换）。
+    #[serde(default)]
+    pub gpu_accel: bool,
 
     /// 设置窗口（右下角「⚙ 设置」弹层）左上角位置（窗口坐标，左上角原点）。
     ///
@@ -216,6 +220,7 @@ impl Default for Settings {
             notify_flash: true,
 
             done_quiet_ms: default_done_quiet_ms(),
+            gpu_accel: false,
             settings_win_pos: None,
         }
     }
@@ -951,6 +956,16 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         assert!(old.notify_toast && old.notify_flash);
     }
 
+
+    /// GPU 字形加速默认关：老配置没这字段时也必须关（正是要省内存那批用户）。
+    #[test]
+    fn gpu_accel_defaults_off() {
+        assert!(!Settings::default().gpu_accel);
+        let old: Settings = serde_json::from_str(r#"{"tui_commands":["nvim"]}"#).unwrap();
+        assert!(!old.gpu_accel);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("\"gpu_accel\":false"), "{json}");
+    }
 
     /// 「✅ 判完成」的静默门槛：默认 3s；旧配置没这字段时也得是 3s（否则老用户
     /// 升级后门槛变成 0，屏幕一动就 🔄、✅ 永不亮）。手改出界的值夹回区间。

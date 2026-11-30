@@ -6554,8 +6554,11 @@ match self.config.settings.project_sort {
         self.tab_state_section_ui(ui);
         ui.separator();
         ui.add_space(6.0);
+        self.render_section_ui(ui);
+        ui.separator();
+        ui.add_space(6.0);
         // 帧率设置已整体移除（曾可调 30 FPS）：持续高帧率重绘会干扰 Windows
-        // 悬停激活窗口（焦点随鼠标）——30 FPS 输出中实测失效、10 FPS 正常（见
+        // 悬停激活窗口（焦点随鼠标）
         // 921f062/0ae5904）。根治 = 去掉可调档，锁死 10 FPS（BUSY_FRAME_MS）。
         ui.add_space(12.0);
         // 窗口自己的操作方法（这是浮层，不是页签，没人会「先猜一下」怎么挪）。
@@ -6565,6 +6568,37 @@ match self.config.settings.project_sort {
         ui.label(RichText::new(format!("配置文件: {}", self.config_path.display())).weak());
     }
 
+
+    /// 设置页的「渲染」区：终端字形是否走纹理图集批渲染。默认关（省内存）。
+    fn render_section_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("🖥️ 渲染").strong());
+        let mut gpu = self.config.settings.gpu_accel;
+        if ui
+            .checkbox(&mut gpu, "GPU 字形加速")
+            .on_hover_text(
+                "开：字形预光栅化进纹理图集，逐格提交顶点（快，但每页图集约 4MB 内存 + 显存）。\n\
+                 关（默认）：每格走 egui 文本排版，不建图集/纹理/网格，内存更低。\n\
+                 切换立即生效：关掉时释放所有页签的图集句柄与网格。\n\
+                 注：整个界面仍由 OpenGL 后端绘制，这里只控制终端字形。",
+            )
+            .changed()
+        {
+            self.config.settings.gpu_accel = gpu;
+            if !gpu {
+                for tab in &mut self.tabs {
+                    if let Tab::Session(s) = tab {
+                        s.gpu = None;
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+            self.save_config(if gpu {
+                "已开启 GPU 字形加速".to_string()
+            } else {
+                "已关闭 GPU 字形加速（省内存）".to_string()
+            });
+        }
+    }
 
     /// 设置窗口「🪟 本窗口」区：说明怎么关、怎么挪、怎么恢复默认位置。
     ///
@@ -9230,6 +9264,7 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                     // 页签崩溃隔离：渲染闭包可能 panic（egui 绘制/term 越界等）。
                     // catch_unwind 捕获后关闭该页签，整个软件继续运行。
                     let dark = self.effective_dark();
+                    let gpu_accel = self.config.settings.gpu_accel;
                     // 设置浮层打开时终端不得抢焦点/吞键盘，否则其上的输入框无法输入（焦点被每帧拽回终端）。
                     let mut term_focused_eff = self.term_focused && !self.settings_open;
                     let status = &mut self.status;
@@ -9247,6 +9282,7 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                                 status,
                                 &mut term_focused_eff,
                                 wheel,
+                                gpu_accel,
                             );
                         }),
                     ) {
