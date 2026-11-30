@@ -573,15 +573,7 @@ fn ui_ok(ui: &egui::Ui) -> Color32 {
     }
 }
 
-fn ui_gray(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        Color32::GRAY
-    } else {
-        Color32::from_gray(90)
-    }
-}
 
-/// 渲染时强制过一遍颜色
 /// 对比不足（含真假同色）时翻成黑/白兑底，保证文字与背景永不相同。
 fn forced_contrast_color(fg: Color32, bg: Color32) -> Color32 {
     let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
@@ -3308,6 +3300,9 @@ pub struct ClientApp {
     /// **不默认打开**：启动一律收起（它不再是页签，也就不存在「上次停在设置页」
     /// 这回事）。关掉后 `current` 若正指着首页就留在首页，指着会话则回会话。
     pub settings_open: bool,
+    /// 本帧刚由「⚙ 设置」按钮或状态栏更新提示打开：这一帧的点击就是「打开」本身，
+    /// `settings_window` 不能把它当成「点窗外收起」（否则提示点开瞬间就被关掉）。
+    settings_just_opened: bool,
     /// 设置窗口**本帧**左上角（窗口坐标，左上角原点）。
     ///
     /// 每帧由 `settings_win_pos` 现算：用户没拖过就贴右下角；拖过就用存下的
@@ -4040,6 +4035,7 @@ impl ClientApp {
             tabs: vec![Tab::Home],
             current: 0,
             settings_open: false,
+            settings_just_opened: false,
             settings_win_pos: egui::Pos2::ZERO,
             screen: Screen::Main,
             selected_project: 0,
@@ -4051,7 +4047,7 @@ impl ClientApp {
             settings_edit_buffer: String::new(),
             settings_tool_dirs,
             settings_new_tool_dir: String::new(),
-            status: Some("在左侧选择项目并点击「启动」启动内嵌终端页签。".to_string()),
+            status: None,
             config_path,
             term_focused: false,
             update_latest: None,
@@ -4293,13 +4289,15 @@ fn strip_geom_for_frame(
         // 判完成延迟输入框：每次打开都从当前配置回填，避免上次未失焦/未保存的残值。
         self.done_quiet_edit = format!("{:.2}", self.config.settings.done_quiet_ms as f64 / 1000.0);
         self.settings_open = true;
+        // 打开动作发生在设置窗口绘制之前（状态栏提示 / 右下角按钮同帧调用）。
+        self.settings_just_opened = true;
     }
 
     /// 关掉设置窗口。会话一个都不动（它不是页签），只把焦点还给原先那页。
+    /// 不写状态栏：关闭是高频动作，刷一行「已收起设置」只会盖掉更新提示。
     fn close_settings(&mut self) {
         self.settings_open = false;
         self.refresh_focus();
-        self.status = Some("已收起设置".to_string());
     }
 
     /// 本帧设置窗口的左上角：两种来源二选一。
@@ -6015,12 +6013,9 @@ let s = TAB_GAP;
         self.status = Some("正在切换命令...".to_string());
     }
 
-/// 状态栏：就一条消息（放不下就截断 + 悬停看全文，右键复制）。
-///
-/// 这一行原来右侧还有个「⋯ 更多」固定簇（检查更新 / 打开目录 / 深浅色）。
-/// 那三项连同「检查更新」按钮全部搬进设置页（`settings_ui` 顶部那一行），
-/// 固定簇连同按钮一起删了：这里没别的控件需要避让，横向滚动区与宽度预算
-/// 一并去掉，消息直接吃满整行。下载/取消/重启与工具安装入口仍在设置页。
+/// 状态栏：只画「要动手 / 出错了」的消息（更新提示、失败、需选择的提示）。
+/// 「已复制选中的文本」「已收起设置」这类流水账、常驻操作教程与会话摘要一律不画。
+/// 没有消息就留空行，不再往底栏塞字。
     /// 状态栏这条消息是不是「发现新版本」提示（可点 → 跳设置页顶部下载）。
     ///
     /// **只看文案，不看 `update_latest` 是否还在**：检查更新回来的那条事件会把
@@ -6031,105 +6026,81 @@ let s = TAB_GAP;
         text.contains("新版本")
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let (text, color) = match &self.status {
-                Some(s) => (s.clone(), ui_warn(ui)),
-                None => match self.tabs.get(self.current) {
-                    Some(Tab::Session(s)) => (
-                        format!(
-                            "会话 {} / {}  项目: {}",
-                            self.current,
-                            self.tabs.len() - 1,
-                            s.title
-                        ),
-                        ui_gray(ui),
-                    ),
-                    _ => (
-"选择项目 → 启动（内嵌终端页签）   |   添加 / 重命名 / 改路径 / 删除   |   检查更新 / 深浅色 / 打开目录：右下角「⚙ 设置」"
-                            .to_string(),
-                        ui_gray(ui),
-                    ),
-                },
-            };
-            // 渲染时强制计算最终前景色：以状态栏实际背景（panel_fill）为基准，
-            // 亮度差不足则翻成黑/白兑底，杜绝背景与文字同色。
-            // override_text_color 优先级高于 RichText::color()，因此还要临时清除它，
-            // 否则 RichText 颜色被全局覆写，前面的对比兜底失效。
-            let bg = ui.visuals().panel_fill;
-            let color = forced_contrast_color(color, bg);
-            let saved_override = ui.visuals().override_text_color;
-            ui.visuals_mut().override_text_color = None;
-            let copy_snapshot = text.clone(); // 渲染前快照，供悬停/右键复制（label 会 move text）
+    /// 只有更新提示与「不处理就出问题」的消息值得占底栏。
+    fn status_msg_is_essential(text: &str) -> bool {
+        Self::status_msg_is_update_hint(text)
+            || [
+                "失败", "错误", "不存在", "无法", "请选择", "请先", "未检测到", "崩溃", "已退出",
+            ]
+            .iter()
+            .any(|k| text.contains(*k))
+    }
 
-// 消息吃满整行：这一行右边没别的控件了（右侧簇已删），不用做宽度
-            // 预算，也不必横向滚动——Label 截断 + 悬停看全文已经够。
-            let msg_w = ui.available_width();
-            let row_h = ui
-                .spacing()
-                .interact_size
-                .y
-                .max(ui.text_style_height(&egui::TextStyle::Body));
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(text) = self
+            .status
+            .as_deref()
+            .filter(|s| Self::status_msg_is_essential(s))
+        else {
+            return;
+        };
+        // “发现新版本 …” 点一下直达设置页顶部的更新横幅（下载按钮在那儿）。
+        let is_update_hint = Self::status_msg_is_update_hint(text);
+        // 以状态栏实际背景为基准兜底，杜绝背景与文字同色；override_text_color
+        // 优先级更高，画这条消息时临时清掉。
+        let color = forced_contrast_color(ui_warn(ui), ui.visuals().panel_fill);
+        let saved_override = ui.visuals().override_text_color;
+        ui.visuals_mut().override_text_color = None;
+        let copy_snapshot = text.to_string();
+        let msg_w = ui.available_width();
+        let row_h = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Body));
+        // add_sized 会把 label 居中；left_to_right(Center) + halign(Min) 钉回左侧。
+        let mut label_resp = ui
+            .allocate_ui_with_layout(
+                egui::vec2(msg_w, row_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text).color(color))
+                            .truncate()
+                            .halign(egui::Align::Min)
+                            .sense(if is_update_hint {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            }),
+                    )
+                },
+            )
+            .inner;
+        if is_update_hint {
+            // egui 0.36 的手型叫 PointingHand；面板/滚动区可能后写光标，再钉一次。
+            label_resp = label_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        ui.visuals_mut().override_text_color = saved_override;
+        let label_resp = label_resp.on_hover_text(if is_update_hint {
+            format!("{copy_snapshot}\n（点击跳到设置页顶部下载）")
+        } else {
+            copy_snapshot.clone()
+        });
+        // 右键复制整条消息（错误可直接复制去反馈）。
+        label_resp.context_menu(|ui| {
+            if ui
+                .button("📋 复制")
+                .on_hover_text("复制整条状态栏消息到剪贴板")
+                .clicked()
             {
-                // “发现新版本 …” 这类提示点一下直达设置页顶部的更新横幅
-                // （下载按钮在那儿）。其余消息只提供悬停全文 + 右键复制。
-                let is_update_hint = Self::status_msg_is_update_hint(&text);
-                        // 不能用 ui.add_sized()：它内部固定用
-                        // Layout::centered_and_justified（egui 0.36 ui.rs:1543），
-                        // 于是 label 整个被**居中**摆在 msg_w × row_h 的框里——
-                        // 文字比框窄就左右各空 (msg_w-宽)/2，看着就是“居中”。
-                        // Label::halign 只管 label 自己 rect 内部的文字，管不到它被
-                        // 摆在框的哪个位置，两者必须一起钉死：这里用
-                        // left_to_right(Center) 固定横向贴左（纵向仍居中，别让文字
-                        // 顶到框上沿），Label 再显式 halign(Min) 管住截断行内部。
-                        let mut label_resp = ui
-                            .allocate_ui_with_layout(
-                                egui::vec2(msg_w, row_h),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(text).color(color))
-                                            .truncate()
-                                            .halign(egui::Align::Min)
-                                            .sense(if is_update_hint {
-                                                egui::Sense::click()
-                                            } else {
-                                                egui::Sense::hover()
-                                            }),
-                                    )
-                                },
-                            )
-                            .inner;
-                        if is_update_hint {
-                            // 再钉一次光标形状：状态栏是整窗最下面一行，egui 的光标
-                            // 图标可能被上层容器（面板 / 滚动区）后写覆盖，光靠
-                            // Sense::click 不够稳。“能点的东西得长得像能点”。
-                            // （egui 0.36 的手型叫 PointingHand。）
-                            label_resp =
-                                label_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        }
-                        ui.visuals_mut().override_text_color = saved_override;
-                        label_resp = label_resp.on_hover_text(if is_update_hint {
-                            format!("{}\n（点击跳到设置页顶部下载）", copy_snapshot)
-                        } else {
-                            copy_snapshot.clone()
-                        });
-                        // 右键快速复制整条状态栏消息（错误/提示可直接复制去反馈或贴给 AI）。
-                        label_resp.context_menu(|ui| {
-                            if ui
-                                .button("📋 复制")
-                                .on_hover_text("复制整条状态栏消息到剪贴板")
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(copy_snapshot.clone());
-                                ui.close();
-                            }
-                        });
-                        if is_update_hint && label_resp.clicked() {
-                            self.open_settings();
-                        }
-}
-});
+                ui.ctx().copy_text(copy_snapshot.clone());
+                ui.close();
+            }
+        });
+        if is_update_hint && label_resp.clicked() {
+            self.open_settings();
+        }
     }
 
     fn home_ui(&mut self, ui: &mut egui::Ui) {
@@ -9328,8 +9299,8 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
 
         // 浮层两件套放在中央面板**之后**：它们要盖在内容（含终端）之上，且要
         // 用到本帧的窗口坐标，所以放在这里、不放进任何面板。
-        let settings_opened_now = self.settings_button(ui);
-        self.settings_window(ui, settings_opened_now);
+        self.settings_button(ui);
+        self.settings_window(ui);
 
         self.input_dialog(ui);
         self.confirm_dialog(ui);
@@ -9358,10 +9329,9 @@ impl ClientApp {
     /// 于是窗口一打开就正好盖住这颗按钮——这是故意的：窗口开着时按钮的用途变成
     /// 「收起来」，被盖住就不该抢点击。收起后按钮露出来，位置本身没变（不会
     /// 在界面上跳来跳去）。
-    /// 返回「本帧是否刚打开窗口」：设置窗口要靠它跳过本帧的「点窗外收起」，
-    /// 否则刚被这颗按钮打开就被同一次点击关掉（按钮通常落在窗口矩形之外）。
-    fn settings_button(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut opened_now = false;
+    /// 打开时只置 `settings_just_opened`：设置窗口靠它跳过本帧的「点窗外收起」，
+    /// 否则刚被打开就被同一次点击关掉（按钮/状态栏提示都在窗口矩形之外）。
+    fn settings_button(&mut self, ui: &mut egui::Ui) {
         let bounds = ui.max_rect();
         let pos = bounds.right_bottom() - egui::vec2(SETTINGS_BTN_MARGIN, SETTINGS_BTN_MARGIN);
         egui::Area::new(egui::Id::new("settings_btn"))
@@ -9387,19 +9357,18 @@ impl ClientApp {
                         self.close_settings();
                     } else {
                         self.open_settings();
-                        opened_now = true;
                     }
                 }
             });
-        opened_now
     }
 
     /// 设置浮层窗口本体（关闭状态下**什么都不画**：不占位、不吃点击）。
     ///
     /// 点窗口外任意处 = 收起（浮层遮挡时「先点一下外面」是用户的自然动作，
-    /// 不必去找 × 或那颗被盖住的 ⚙）。`opened_now` 是 settings_button 本帧
-    /// 刚打开窗口的标记，那一帧的点击就是「打开」本身，不能再当「点外面」。
-    fn settings_window(&mut self, ui: &mut egui::Ui, opened_now: bool) {
+    /// 不必去找 × 或那颗被盖住的 ⚙）。`just_opened` 表示本帧刚由按钮或状态栏
+    /// 更新提示打开：那一帧的点击就是「打开」本身，不能再当「点外面」。
+    fn settings_window(&mut self, ui: &mut egui::Ui) {
+        let just_opened = std::mem::take(&mut self.settings_just_opened);
         if !self.settings_open {
             return;
         }
@@ -9513,7 +9482,7 @@ impl ClientApp {
             self.config.settings.settings_win_pos = Some([pos.x, pos.y]);
         }
         // 点窗外收起：egui 的 click 已排除拖动（拖标题栏/拖选文本不会误关）。
-        let clicked_outside = !opened_now
+        let clicked_outside = !just_opened
             && ui.input(|i| {
                 i.pointer.any_click()
                     && i.pointer
@@ -9930,6 +9899,17 @@ mod settings_accordion_tests {
         assert!(App::status_msg_is_update_hint("新版本已就绪，重启一下即生效"));
         assert!(!App::status_msg_is_update_hint("正在检查更新…"));
         assert!(!App::status_msg_is_update_hint("已启动 2 个会话 · pi v0.1.0"));
+    }
+
+    /// 底栏只留更新提示与真需要处理的消息；操作回执不占一行。
+    #[test]
+    fn status_bar_shows_only_essential_messages() {
+        assert!(App::status_msg_is_essential("发现新版本 v0.2.0，点这条跳设置页下载"));
+        assert!(App::status_msg_is_essential("保存配置失败: 磁盘已满"));
+        assert!(App::status_msg_is_essential("目录不存在: D:\\gone"));
+        assert!(!App::status_msg_is_essential("已复制选中的文本"));
+        assert!(!App::status_msg_is_essential("已收起设置"));
+        assert!(!App::status_msg_is_essential("正在检查更新…"));
     }
 
     /// 一帧的结果：这一帧真正画了正文的块 + 各块标题行可点的位置。
@@ -10375,6 +10355,18 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
     /// 旧版设置是常驻页签（不可关不可拖），位置这一路根本不存在——这条测试
     /// 钉的是「默认落点」：窗口右上角必须落在内容区右下角以内，否则一打开
     /// 就有一截在窗口外，用户得先找窗口。
+    /// 状态栏提示与右下角按钮共用同一条「刚打开」标记：这一帧的点击不能被
+    /// 当成「点窗外收起」，否则浮层刚打开就瞬间关掉。
+    #[test]
+    fn opening_settings_suppresses_outside_click_this_frame() {
+        let mut app = settings_win_app(None);
+        assert!(!app.settings_just_opened);
+        app.open_settings();
+        assert!(app.settings_open && app.settings_just_opened);
+        assert!(std::mem::take(&mut app.settings_just_opened));
+        assert!(!app.settings_just_opened);
+    }
+
     #[test]
     fn settings_window_defaults_to_bottom_right() {
         let app = settings_win_app(None);
@@ -10445,6 +10437,7 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             tabs: vec![Tab::Home],
             current: 0,
             settings_open: false,
+            settings_just_opened: false,
             settings_win_pos: egui::Pos2::ZERO,
             screen: super::Screen::Main,
             selected_project: 0,
