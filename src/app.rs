@@ -223,10 +223,21 @@ pub enum ConfirmDialog {
 enum TabAction {
     Activate(usize),
     Close(usize),
+    CloseAll,
+    CloseLeft(usize),
+    CloseRight(usize),
     OpenDir(usize),
     OpenVSCode(usize),
     SwitchCommand(usize, String),
     Restart(usize),
+}
+
+/// 右键页签的批量关闭范围。左/右都以右键点中的那个页签为界；首页恒在 0，永不参与。
+#[derive(Clone, Copy)]
+enum CloseScope {
+    All,
+    Left,
+    Right,
 }
 
 /// 项目列表点击/双击/右键菜单产生的动作。
@@ -2945,6 +2956,15 @@ fn tab_wheel_steps(wheel: terminal::Wheel) -> i32 {
     (steps as i32).clamp(-8, 8)
 }
 
+/// 右键批量关闭的页签下标范围：首页 0 永不参与；左/右以右键点中的页签为界。
+fn tab_close_indices(scope: CloseScope, clicked: usize, len: usize) -> std::ops::Range<usize> {
+    match scope {
+        CloseScope::All => 1..len,
+        CloseScope::Left => 1..clicked.min(len),
+        CloseScope::Right => clicked.saturating_add(1).min(len)..len,
+    }
+}
+
 /// 滚轮切页目标：在整条页签栏上循环，0（首页）也在环里（纯函数）。
 /// Ctrl+Tab 故意排除首页（见 tab_cycle_target），滚轮不排除。
 fn tab_wheel_target(tabs: &[Tab], current: usize, steps: i32) -> Option<usize> {
@@ -4808,6 +4828,14 @@ fn strip_geom_for_frame(
         }
     }
 
+    /// 批量关闭页签：倒序删，前面的页签先移走不会让后面的下标失效。
+    /// current 由 close_session 自己修，逐次倒关后仍会落在正确的页签上。
+    fn close_tabs(&mut self, scope: CloseScope, clicked: usize) {
+        for i in tab_close_indices(scope, clicked, self.tabs.len()).rev() {
+            self.close_session(i);
+        }
+    }
+
     fn relaunch_session(&mut self, dir: String, title: String) {
         self.pending_relaunch.push(PendingRelaunch {
             tab_index: self.tabs.len(),
@@ -5633,6 +5661,34 @@ let icon = tab_icon_from_snap(
                             ui.close();
                         }
                         ui.separator();
+                        ui.menu_button("🗙 关闭页签", |ui| {
+                            ui.set_min_width(200.0);
+                            if ui
+                                .button("关闭全部（默认）")
+                                .on_hover_text("关闭所有会话页签，首页保留")
+                                .clicked()
+                            {
+                                actions.push(TabAction::CloseAll);
+                                ui.close();
+                            }
+                            if ui
+                                .button("关闭左侧所有")
+                                .on_hover_text("关闭该页签左边的所有会话页签，不含该页签")
+                                .clicked()
+                            {
+                                actions.push(TabAction::CloseLeft(i));
+                                ui.close();
+                            }
+                            if ui
+                                .button("关闭右侧所有")
+                                .on_hover_text("关闭该页签右边的所有会话页签，不含该页签")
+                                .clicked()
+                            {
+                                actions.push(TabAction::CloseRight(i));
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
                         // 切换该页签的启动命令：在设置里配置的 TUI 命令列表中选一个，
                         // 选完立即用新命令重启本页签（保持目录与页签位置）。
                         if self.config.settings.tui_commands.is_empty() {
@@ -5804,6 +5860,9 @@ let s = TAB_GAP;
                     self.refresh_focus();
                 }
                 TabAction::Close(i) => self.close_session(i),
+                TabAction::CloseAll => self.close_tabs(CloseScope::All, 0),
+                TabAction::CloseLeft(i) => self.close_tabs(CloseScope::Left, i),
+                TabAction::CloseRight(i) => self.close_tabs(CloseScope::Right, i),
                 TabAction::OpenDir(i) => {
                     if let Some(Tab::Session(s)) = self.tabs.get(i) {
                         let dir = s.dir.clone();
@@ -6458,6 +6517,12 @@ match self.config.settings.project_sort {
             );
             if open_dir.clicked() {
                 self.open_explorer(&p.path);
+            }
+            let open_vscode = ui
+                .add_enabled(exists, egui::Button::new("⌨ 在 VSCode 打开"))
+                .on_hover_text("用 VS Code 打开该目录（需安装 code 命令并加入 PATH）");
+            if open_vscode.clicked() {
+                self.open_in_vscode(&p.path);
             }
             if ui.button("重命名").clicked() {
                 self.open_rename();
@@ -10088,9 +10153,10 @@ mod settings_accordion_tests {
 #[cfg(test)]
 mod restore_coords_tests {
     use super::{
-        offset_to_show, restore_coords, strip_geom, strip_offset, tab_cycle_target, tab_wheel_steps,
-        tab_wheel_target, StripMetrics, Tab, TabKind, CLOSE_GAP, CLOSE_GLYPH, CLOSE_HIT_PAD_X,
-        CLOSE_HIT_PAD_Y, SETTINGS_BTN_MARGIN, SETTINGS_WIN,
+        offset_to_show, restore_coords, strip_geom, strip_offset, tab_close_indices,
+        tab_cycle_target, tab_wheel_steps, tab_wheel_target, CloseScope, StripMetrics, Tab,
+        TabKind, CLOSE_GAP, CLOSE_GLYPH, CLOSE_HIT_PAD_X, CLOSE_HIT_PAD_Y, SETTINGS_BTN_MARGIN,
+        SETTINGS_WIN,
     };
     use eframe::egui;
 
@@ -10153,6 +10219,23 @@ mod restore_coords_tests {
         assert_eq!(tab_wheel_target(&tabs, 0, 1), Some(1));
         assert_eq!(tab_wheel_target(&[Tab::Home], 0, 1), Some(0));
         assert_eq!(tab_wheel_target(&[], 0, 1), None);
+    }
+
+    /// 右键批量关闭：首页永不参与；左/右以右键点中的页签为界（不含它自己）。
+    #[test]
+    fn close_scope_targets_sessions_only() {
+        let ids = |scope, clicked, len| {
+            tab_close_indices(scope, clicked, len)
+                .collect::<Vec<_>>()
+        };
+        // H A B C D：右键 C(3)
+        assert_eq!(ids(CloseScope::All, 3, 5), vec![1, 2, 3, 4]);
+        assert_eq!(ids(CloseScope::Left, 3, 5), vec![1, 2]);
+        assert_eq!(ids(CloseScope::Right, 3, 5), vec![4]);
+        // 边界：最左没有左侧、最右没有右侧、只剩首页时没有可关项。
+        assert!(ids(CloseScope::Left, 1, 5).is_empty());
+        assert!(ids(CloseScope::Right, 4, 5).is_empty());
+        assert!(ids(CloseScope::All, 0, 1).is_empty());
     }
 
     /// 没有项目页签时（只剩首页；设置是浮层不是页签）→ 按键不做事，不能
