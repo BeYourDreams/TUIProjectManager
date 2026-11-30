@@ -3724,9 +3724,9 @@ struct SettingsWinSpec {
 }
 const SETTINGS_WIN: SettingsWinSpec = SettingsWinSpec { w: 720.0, h: 560.0 };
 
-/// 右下角「⚙ 设置」按钮与窗口边缘/状态栏之间的留白。按钮与默认窗口位置共用
-/// 这一份数字，两者才不会各算各的、互相压住。
-const SETTINGS_BTN_MARGIN: f32 = 10.0;
+/// 设置窗口默认位置与内容区右下角之间的留白。按钮已经贴死右下角，窗口仍
+/// 让开一圈，免得边框顶到内容区边缘。
+const SETTINGS_WIN_MARGIN: f32 = 10.0;
 
 /// 页签栏里页签内外的固定空隙（绘制与滚动量算共用一份数字，避免两处漂移）。
 const TAB_GAP: f32 = 4.0;
@@ -4311,9 +4311,8 @@ fn strip_geom_for_frame(
         let p = match self.config.settings.settings_win_pos {
             Some([x, y]) => egui::pos2(x, y),
             None => {
-                // 右下角：按钮所在的右下角减去窗口自己的尺寸（再让开按钮那一小块
-                // 与内边距，别压在按钮上）。
-                let sec = bounds.shrink(SETTINGS_BTN_MARGIN);
+                // 右下角：按钮已贴到角上，窗口再往里让开一圈，别顶着边缘。
+                let sec = bounds.shrink(SETTINGS_WIN_MARGIN);
                 egui::pos2(sec.right(), sec.bottom()) - egui::vec2(SETTINGS_WIN.w, SETTINGS_WIN.h)
             }
         };
@@ -9321,7 +9320,7 @@ impl ClientApp {
 
     /// 右下角的「⚙ 设置」按钮（常驻，永远在内容之上）。
     ///
-    /// 位置贴着内容区右下角再让开状态栏那个面板：ui() 里的 ui.max_rect() 已经是
+    /// 位置贴死内容区右下角，上下左右都不留白：ui() 里的 ui.max_rect() 已经是
     /// 「除去顶部页签栏与底部状态栏」的内容区，直接量它即可，不用硬编码状态栏
     /// 高度（改状态栏高度时按钮跟着走）。
     ///
@@ -9333,7 +9332,7 @@ impl ClientApp {
     /// 否则刚被打开就被同一次点击关掉（按钮/状态栏提示都在窗口矩形之外）。
     fn settings_button(&mut self, ui: &mut egui::Ui) {
         let bounds = ui.max_rect();
-        let pos = bounds.right_bottom() - egui::vec2(SETTINGS_BTN_MARGIN, SETTINGS_BTN_MARGIN);
+        let pos = bounds.right_bottom();
         egui::Area::new(egui::Id::new("settings_btn"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
@@ -9382,7 +9381,7 @@ impl ClientApp {
         // 宽度还有个下限 320：设置页里的滑杆/表格/输入框都是按几百像素排的，
         // 再窄就只剩「控件互相挤」，不如让窗口探出可视区（有 constrain 夹回来）
         // ——实际能不能窄到这个数由窗口最小宽度（760）兜住，这行只防极端 DPI。
-        let h = (bounds.height() - SETTINGS_BTN_MARGIN * 2.0 - 30.0).clamp(240.0, SETTINGS_WIN.h);
+        let h = (bounds.height() - SETTINGS_WIN_MARGIN * 2.0 - 30.0).clamp(240.0, SETTINGS_WIN.h);
         let w = SETTINGS_WIN.w.min(bounds.width() - 24.0).max(320.0);
         let mut closed = false;
         let area = egui::Area::new(egui::Id::new("settings_win"))
@@ -10135,8 +10134,8 @@ mod restore_coords_tests {
     use super::{
         offset_to_show, restore_coords, strip_geom, strip_offset, tab_close_indices,
         tab_cycle_target, tab_wheel_steps, tab_wheel_target, CloseScope, StripMetrics, Tab,
-        TabKind, CLOSE_GAP, CLOSE_GLYPH, CLOSE_HIT_PAD_X, CLOSE_HIT_PAD_Y, SETTINGS_BTN_MARGIN,
-        SETTINGS_WIN,
+        TabKind, CLOSE_GAP, CLOSE_GLYPH, CLOSE_HIT_PAD_X, CLOSE_HIT_PAD_Y, SETTINGS_WIN,
+        SETTINGS_WIN_MARGIN,
     };
     use eframe::egui;
 
@@ -10377,9 +10376,9 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             bounds.contains_rect(win),
             "默认位置必须整窗可见（win={win:?} bounds={bounds:?}）"
         );
-        // 右下角 = 让开一个按钮留白
-        assert!((win.right() - (bounds.right() - SETTINGS_BTN_MARGIN)).abs() < 0.5);
-        assert!((win.bottom() - (bounds.bottom() - SETTINGS_BTN_MARGIN)).abs() < 0.5);
+        // 窗口右下角 = 内容区右下角再让开一圈
+        assert!((win.right() - (bounds.right() - SETTINGS_WIN_MARGIN)).abs() < 0.5);
+        assert!((win.bottom() - (bounds.bottom() - SETTINGS_WIN_MARGIN)).abs() < 0.5);
     }
 
     /// 拖过 → 用存下的位置；但窗口缩到装不下时必须夹回可见范围（否则用户
