@@ -217,12 +217,16 @@ pub enum ConfirmDialog {
     DeleteProject { index: usize, name: String },
     /// 会话页签崩溃后的处理选择：重新打开 / 关闭。
     RelaunchSession { dir: String, title: String, reason: String },
+    /// 双击关闭仍在运行的会话：进程会被终止，先确认。
+    CloseRunning { index: usize, title: String, dir: String },
 }
 
 /// 页签栏点击/右键菜单产生的动作。
 enum TabAction {
     Activate(usize),
     Close(usize),
+    /// 双击页签正文：空闲会话直接关，运行中的先弹确认。
+    DoubleClose(usize),
     CloseAll,
     CloseLeft(usize),
     CloseRight(usize),
@@ -4833,6 +4837,22 @@ fn strip_geom_for_frame(
         }
     }
 
+    /// 双击页签的关闭：已退出的直接关；还在跑的先问一次，免得误杀长任务。
+    fn double_close_session(&mut self, idx: usize) {
+        let Some(Tab::Session(s)) = self.tabs.get(idx) else {
+            return;
+        };
+        if s.exited.load(Ordering::Acquire) {
+            self.close_session(idx);
+        } else {
+            self.confirm = Some(ConfirmDialog::CloseRunning {
+                index: idx,
+                title: s.title.clone(),
+                dir: s.dir.clone(),
+            });
+        }
+    }
+
     fn relaunch_session(&mut self, dir: String, title: String) {
         self.pending_relaunch.push(PendingRelaunch {
             tab_index: self.tabs.len(),
@@ -5621,15 +5641,21 @@ let icon = tab_icon_from_snap(
                     }
                     // 只认指针点击：键盘（Enter/Space）落在页签上不切页也不关页，
                     // 否则终端里一次误落的回车就能把当前页签切走/关掉。
+                    let pos = ui.ctx().pointer_interact_pos();
+                    let on_close = pos.is_some_and(|p| close_rect.contains(p));
+                    let double_click = resp.double_clicked();
                     if resp.clicked_by(egui::PointerButton::Primary) {
-                        let pos = ui.ctx().pointer_interact_pos();
                         // 指针按在 × 上 —— 关闭；否则 —— 激活。即便已激活也推送 Activate，
                         // 让「输出结束」对号在点击当前页签时也能被清除。
-                        if pos.is_some_and(|p| close_rect.contains(p)) {
+                        if on_close {
                             actions.push(TabAction::Close(i));
-                        } else {
+                        } else if !double_click {
+                            // 双击的第二击不再激活：这个页签马上就要关掉。
                             actions.push(TabAction::Activate(i));
                         }
+                    }
+                    if double_click && !on_close {
+                        actions.push(TabAction::DoubleClose(i));
                     }
                     // 右键页签弹出菜单：打开目录 / 在 VSCode 打开（整块右键都响应）。
                     resp.context_menu(|ui| {
@@ -5857,6 +5883,7 @@ let s = TAB_GAP;
                     self.refresh_focus();
                 }
                 TabAction::Close(i) => self.close_session(i),
+                TabAction::DoubleClose(i) => self.double_close_session(i),
                 TabAction::CloseAll => self.close_tabs(CloseScope::All, 0),
                 TabAction::CloseLeft(i) => self.close_tabs(CloseScope::Left, i),
                 TabAction::CloseRight(i) => self.close_tabs(CloseScope::Right, i),
@@ -8607,6 +8634,13 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                     0,
                 )
             }
+            ConfirmDialog::CloseRunning { title, .. } => {
+                confirm_label = "仍要关闭";
+                (
+                    format!("终端页签「{title}」仍在运行，关闭会终止其中的进程。确定关闭吗？"),
+                    0,
+                )
+            }
         };
         let mut yes = false;
         let mut no = false;
@@ -8638,9 +8672,31 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                 ConfirmDialog::RelaunchSession { dir, title, .. } => {
                     self.relaunch_session(dir, title)
                 }
+                ConfirmDialog::CloseRunning { index, title, dir } => {
+                    // 弹窗期间别的页签可能被关/重排，按标题+目录找回目标，
+                    // 别让确认按钮杀掉已经挪到这个下标的另一个会话。
+                    let target = self
+                        .tabs
+                        .get(index)
+                        .is_some_and(|t| {
+                            matches!(t, Tab::Session(s) if s.title == title && s.dir == dir)
+                        })
+                        .then_some(index)
+                        .or_else(|| {
+                            self.tabs.iter().position(|t| {
+                                matches!(t, Tab::Session(s) if s.title == title && s.dir == dir)
+                            })
+                        });
+                    if let Some(i) = target {
+                        self.close_session(i);
+                    }
+                }
             }
         } else if !no {
             self.confirm = Some(dialog);
+        } else if matches!(dialog, ConfirmDialog::CloseRunning { .. }) {
+            // 弹窗期间屏蔽了终端焦点，取消后得把键盘还给当前终端。
+            self.refresh_focus();
         }
     }
 }
@@ -9265,8 +9321,12 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                     // catch_unwind 捕获后关闭该页签，整个软件继续运行。
                     let dark = self.effective_dark();
                     let gpu_accel = self.config.settings.gpu_accel;
-                    // 设置浮层打开时终端不得抢焦点/吞键盘，否则其上的输入框无法输入（焦点被每帧拽回终端）。
-                    let mut term_focused_eff = self.term_focused && !self.settings_open;
+                    // 设置浮层/双击关闭确认打开时终端不得抢焦点/吞键盘：
+                    // 前者输入框会打不了字，后者的 Esc/Enter 会被焦点锁吞掉。
+                    // 其他确认弹窗（删除项目/崩溃重开）保持原有焦点行为。
+                    let overlay_open = self.settings_open
+                        || matches!(self.confirm, Some(ConfirmDialog::CloseRunning { .. }));
+                    let mut term_focused_eff = self.term_focused && !overlay_open;
                     let status = &mut self.status;
                     let wheel = &self.wheel;
                     let sess = match self.tabs.get_mut(self.current) {
@@ -9295,7 +9355,7 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                                 .unwrap_or_else(|| "未知错误".to_string()),
                         ),
                     };
-                    if !self.settings_open {
+                    if !overlay_open {
                         self.term_focused = term_focused_eff;
                     }
                     if let Some(reason) = crashed {

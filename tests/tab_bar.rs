@@ -25,11 +25,13 @@ struct App {
     drag_tab: Option<usize>,
     rects: Vec<(usize, Rect)>,
     home_rect: Option<Rect>,
+    confirm: Option<usize>,
 }
 
 enum Action {
     Activate(usize),
     Close(usize),
+    DoubleClose(usize),
 }
 
 fn tab_bg(sel: Color32, selected: bool, hovering: bool) -> Color32 {
@@ -43,6 +45,22 @@ fn tab_bg(sel: Color32, selected: bool, hovering: bool) -> Color32 {
 }
 
 impl App {
+    fn close_tab(&mut self, i: usize) {
+        self.tabs.remove(i);
+        if self.current >= i && self.current > 0 {
+            self.current -= 1;
+        }
+    }
+
+    /// 模拟确认弹窗：确认才真正关闭，取消保留页签。
+    fn answer_confirm(&mut self, yes: bool) {
+        if let Some(i) = self.confirm.take()
+            && yes
+        {
+            self.close_tab(i);
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut actions: Vec<Action> = Vec::new();
         let sel_fill = ui.visuals().selection.bg_fill;
@@ -113,13 +131,18 @@ impl App {
                     if resp.dragged() {
                         drag_index = Some(i);
                     }
+                    let pos = ui.ctx().pointer_interact_pos();
+                    let on_close = pos.is_some_and(|p| close_rect.contains(p));
+                    let double = resp.double_clicked();
                     if resp.clicked() {
-                        let pos = ui.ctx().pointer_interact_pos();
-                        if pos.is_some_and(|p| close_rect.contains(p)) {
+                        if on_close {
                             actions.push(Action::Close(i));
-                        } else if !selected {
+                        } else if !double && !selected {
                             actions.push(Action::Activate(i));
                         }
+                    }
+                    if double && !on_close {
+                        actions.push(Action::DoubleClose(i));
                     }
                     // × 上悬停 → 小手（其余区域保持普通箭头）。
                     if resp.hovered()
@@ -192,10 +215,12 @@ impl App {
         for action in actions {
             match action {
                 Action::Activate(i) => self.current = i,
-                Action::Close(i) => {
-                    self.tabs.remove(i);
-                    if self.current >= i && self.current > 0 {
-                        self.current -= 1;
+                Action::Close(i) => self.close_tab(i),
+                Action::DoubleClose(i) => {
+                    if matches!(self.tabs.get(i), Some(Tab::Session(s)) if !s.exited) {
+                        self.confirm = Some(i);
+                    } else {
+                        self.close_tab(i);
                     }
                 }
             }
@@ -215,7 +240,7 @@ fn new_app() -> App {
         drag_tab: None,
         rects: Vec::new(),
         home_rect: None,
-
+        confirm: None,
     }
 }
 
@@ -350,3 +375,51 @@ fn click_close_drag_cursor() {
     assert_eq!(titles(&d), vec!["H", "bbb", "aaa", "ccc"], "拖动应重排");
     assert_eq!(d.current, 0, "拖动不改选中");
 }
+/// 回归：双击页签正文关闭会话——运行中的必须先确认，空闲的直接关。
+/// 单击路径仍由 click_close_drag_cursor 覆盖，这里只管第二击。
+#[test]
+fn double_click_close_needs_confirm_for_running_tabs() {
+    // 每个场景独立 Context：egui 的连击计数按上下文保存，共用会把第二组双击算成三击。
+    fn scene() -> (Context, Pos2) {
+        let ctx = font_ctx();
+        let mut warm = new_app();
+        frame(&ctx, vec![Event::PointerMoved(Pos2::new(10.0, 10.0))], &mut warm);
+        frame(&ctx, vec![Event::PointerMoved(Pos2::new(10.0, 10.0))], &mut warm);
+        let p = warm.rects.iter().find(|(i, _)| *i == 1).unwrap().1.center();
+        (ctx, p)
+    }
+
+    fn double_click(ctx: &Context, p: Pos2, app: &mut App) {
+        frame(ctx, vec![Event::PointerMoved(p)], app);
+        frame(ctx, vec![btn(p, true)], app);
+        frame(ctx, vec![btn(p, false)], app);
+        frame(ctx, vec![btn(p, true)], app);
+        frame(ctx, vec![btn(p, false)], app);
+    }
+
+    // 运行中：弹确认，确认前页签还在；取消后仍在。
+    let (ctx, p) = scene();
+    let mut running = new_app();
+    double_click(&ctx, p, &mut running);
+    assert_eq!(running.confirm, Some(1), "运行中的页签双击应先弹确认");
+    assert_eq!(titles(&running), vec!["H", "aaa", "bbb", "ccc"]);
+    running.answer_confirm(false);
+    assert_eq!(titles(&running), vec!["H", "aaa", "bbb", "ccc"], "取消不能关页签");
+
+    let (ctx, p) = scene();
+    let mut confirmed = new_app();
+    double_click(&ctx, p, &mut confirmed);
+    confirmed.answer_confirm(true);
+    assert_eq!(titles(&confirmed), vec!["H", "bbb", "ccc"], "确认后应关闭该页签");
+
+    // 已退出：不需要二次确认，双击即关。
+    let (ctx, p) = scene();
+    let mut idle = new_app();
+    if let Tab::Session(s) = &mut idle.tabs[1] {
+        s.exited = true;
+    }
+    double_click(&ctx, p, &mut idle);
+    assert_eq!(idle.confirm, None, "已退出的页签不该弹确认");
+    assert_eq!(titles(&idle), vec!["H", "bbb", "ccc"], "空闲页签双击应直接关闭");
+}
+
