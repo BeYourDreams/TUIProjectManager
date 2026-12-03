@@ -4837,12 +4837,19 @@ fn strip_geom_for_frame(
         }
     }
 
-    /// 双击页签的关闭：已退出的直接关；还在跑的先问一次，免得误杀长任务。
+    /// 双击页签的关闭：已退出/空闲状态直接关，复用 × 按钮逻辑；运行中先确认。
     fn double_close_session(&mut self, idx: usize) {
         let Some(Tab::Session(s)) = self.tabs.get(idx) else {
             return;
         };
-        if s.exited.load(Ordering::Acquire) {
+        let now_ms = crate::now_ms();
+        let icon = session_icon_code(
+            s,
+            s.has_been_viewed.load(Ordering::Relaxed),
+            now_ms,
+            self.config.settings.done_quiet_ms,
+        );
+        if s.exited.load(Ordering::Acquire) || icon == ICON_EMPTY {
             self.close_session(idx);
         } else {
             self.confirm = Some(ConfirmDialog::CloseRunning {
