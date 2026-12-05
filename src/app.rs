@@ -212,13 +212,32 @@ impl InputDialog {
     }
 }
 
+/// 页签操作（关闭/重启/切换命令）统一走这个确认。
+#[derive(Clone)]
+pub enum TabOp {
+    CloseOne,
+    CloseMany(CloseScope),
+    Restart,
+    SwitchCommand(String),
+}
+
 /// 确认弹窗。
 pub enum ConfirmDialog {
     DeleteProject { index: usize, name: String },
     /// 会话页签崩溃后的处理选择：重新打开 / 关闭。
     RelaunchSession { dir: String, title: String, reason: String },
-    /// 双击关闭仍在运行的会话：进程会被终止，先确认。
-    CloseRunning { index: usize, title: String, dir: String },
+    /// 页签操作二次确认：x/双击/关闭菜单/重启/切换命令共用。
+    TabOperation {
+        op: TabOp,
+        /// 单目标页签索引（CloseMany 时为点击的那个页签）。
+        index: usize,
+        title: String,
+        dir: String,
+        /// 目标中是否有仍在运行的会话（用于提示文案）。
+        running: bool,
+        /// CloseMany 时命中的会话数。
+        count: usize,
+    },
 }
 
 /// 页签栏点击/右键菜单产生的动作。
@@ -238,7 +257,7 @@ enum TabAction {
 
 /// 右键页签的批量关闭范围。左/右都以右键点中的那个页签为界；首页恒在 0，永不参与。
 #[derive(Clone, Copy)]
-enum CloseScope {
+pub enum CloseScope {
     All,
     Left,
     Right,
@@ -4829,19 +4848,12 @@ fn strip_geom_for_frame(
         }
     }
 
-    /// 批量关闭页签：倒序删，前面的页签先移走不会让后面的下标失效。
-    /// current 由 close_session 自己修，逐次倒关后仍会落在正确的页签上。
-    fn close_tabs(&mut self, scope: CloseScope, clicked: usize) {
-        for i in tab_close_indices(scope, clicked, self.tabs.len()).rev() {
-            self.close_session(i);
+    /// 页签会话是否仍在运行（用于二次确认文案）。
+    fn tab_is_running(&self, idx: usize) -> bool {
+        let Some(Tab::Session(s)) = self.tabs.get(idx) else { return false };
+        if s.exited.load(Ordering::Acquire) {
+            return false;
         }
-    }
-
-    /// 双击页签的关闭：已退出/空闲状态直接关，复用 × 按钮逻辑；运行中先确认。
-    fn double_close_session(&mut self, idx: usize) {
-        let Some(Tab::Session(s)) = self.tabs.get(idx) else {
-            return;
-        };
         let now_ms = crate::now_ms();
         let icon = session_icon_code(
             s,
@@ -4849,15 +4861,105 @@ fn strip_geom_for_frame(
             now_ms,
             self.config.settings.done_quiet_ms,
         );
-        if s.exited.load(Ordering::Acquire) || icon == ICON_EMPTY {
-            self.close_session(idx);
-        } else {
-            self.confirm = Some(ConfirmDialog::CloseRunning {
-                index: idx,
-                title: s.title.clone(),
-                dir: s.dir.clone(),
-            });
+        icon != ICON_EMPTY
+    }
+
+    /// 统一入口：验证页签状态后弹二次确认（x/双击/关闭菜单/重启/切换命令共用）。
+    fn request_tab_op(&mut self, op: TabOp, index: usize) {
+        match &op {
+            TabOp::CloseMany(scope) => {
+                let indices = tab_close_indices(*scope, index, self.tabs.len());
+                let count = indices.len();
+                if count == 0 {
+                    return;
+                }
+                let running = indices.clone().any(|i| self.tab_is_running(i));
+                let (title, dir) = match self.tabs.get(index) {
+                    Some(Tab::Session(s)) => (s.title.clone(), s.dir.clone()),
+                    Some(Tab::Placeholder { title }) => (title.clone(), String::new()),
+                    _ => (String::new(), String::new()),
+                };
+                self.confirm = Some(ConfirmDialog::TabOperation {
+                    op,
+                    index,
+                    title,
+                    dir,
+                    running,
+                    count,
+                });
+            }
+            _ => {
+                let Some(tab) = self.tabs.get(index) else { return };
+                let (title, dir) = match tab {
+                    Tab::Session(s) => (s.title.clone(), s.dir.clone()),
+                    Tab::Placeholder { title } => (title.clone(), String::new()),
+                    Tab::Home => return,
+                };
+                // 切换命令若目标与当前一致，不弹窗。
+                if let TabOp::SwitchCommand(cmd) = &op {
+                    if let Tab::Session(s) = tab {
+                        if s.cmd.trim() == cmd.trim() {
+                            return;
+                        }
+                    }
+                }
+                let running = self.tab_is_running(index);
+                self.confirm = Some(ConfirmDialog::TabOperation {
+                    op,
+                    index,
+                    title,
+                    dir,
+                    running,
+                    count: 1,
+                });
+            }
         }
+    }
+
+    /// 批量关闭页签：倒序删，前面的页签先移走不会让后面的下标失效。
+    fn close_tabs(&mut self, scope: CloseScope, clicked: usize) {
+        for i in tab_close_indices(scope, clicked, self.tabs.len()).rev() {
+            self.close_session(i);
+        }
+    }
+
+    /// 确认后执行页签操作（与 request_tab_op 配对）。
+    fn apply_tab_op(&mut self, op: TabOp, index: usize, title: &str, dir: &str) {
+        match op {
+            TabOp::CloseMany(scope) => {
+                // 弹窗期间可能有变动，按当前状态重新计算范围。
+                let anchor = self.resolve_tab_index(index, title, dir).unwrap_or(index);
+                self.close_tabs(scope, anchor);
+            }
+            TabOp::CloseOne => {
+                if let Some(i) = self.resolve_tab_index(index, title, dir) {
+                    self.close_session(i);
+                }
+            }
+            TabOp::Restart => {
+                if let Some(i) = self.resolve_tab_index(index, title, dir) {
+                    self.restart_tab(i);
+                }
+            }
+            TabOp::SwitchCommand(cmd) => {
+                if let Some(i) = self.resolve_tab_index(index, title, dir) {
+                    self.switch_tab_command(i, cmd);
+                }
+            }
+        }
+    }
+
+    /// 弹窗期间页签可能重排：优先用原下标命中同一 title+dir，否则按 title+dir 搜索。
+    fn resolve_tab_index(&self, index: usize, title: &str, dir: &str) -> Option<usize> {
+        let matches = |t: &Tab| match t {
+            Tab::Session(s) => s.title == title && s.dir == dir,
+            Tab::Placeholder { title: ttitle } => ttitle == title && dir.is_empty(),
+            Tab::Home => false,
+        };
+        if self.tabs.get(index).is_some_and(matches) {
+            return Some(index);
+        }
+        self.tabs.iter().position(matches)
     }
 
     fn relaunch_session(&mut self, dir: String, title: String) {
@@ -5889,11 +5991,17 @@ let s = TAB_GAP;
                     self.current = i;
                     self.refresh_focus();
                 }
-                TabAction::Close(i) => self.close_session(i),
-                TabAction::DoubleClose(i) => self.double_close_session(i),
-                TabAction::CloseAll => self.close_tabs(CloseScope::All, 0),
-                TabAction::CloseLeft(i) => self.close_tabs(CloseScope::Left, i),
-                TabAction::CloseRight(i) => self.close_tabs(CloseScope::Right, i),
+                // x / 双击 / 关闭菜单 / 重启 / 切换命令：统一先验状态再二次确认。
+                TabAction::Close(i) | TabAction::DoubleClose(i) => {
+                    self.request_tab_op(TabOp::CloseOne, i)
+                }
+                TabAction::CloseAll => self.request_tab_op(TabOp::CloseMany(CloseScope::All), 0),
+                TabAction::CloseLeft(i) => {
+                    self.request_tab_op(TabOp::CloseMany(CloseScope::Left), i)
+                }
+                TabAction::CloseRight(i) => {
+                    self.request_tab_op(TabOp::CloseMany(CloseScope::Right), i)
+                }
                 TabAction::OpenDir(i) => {
                     if let Some(Tab::Session(s)) = self.tabs.get(i) {
                         let dir = s.dir.clone();
@@ -5914,8 +6022,8 @@ let s = TAB_GAP;
                         }
                     }
                 }
-                TabAction::SwitchCommand(i, cmd) => self.switch_tab_command(i, cmd),
-                TabAction::Restart(i) => self.restart_tab(i),
+                TabAction::SwitchCommand(i, cmd) => self.request_tab_op(TabOp::SwitchCommand(cmd), i),
+                TabAction::Restart(i) => self.request_tab_op(TabOp::Restart, i),
             }
         }
     }
@@ -8629,24 +8737,53 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
             None => return,
         };
         let confirm_label;
-        let (message, _index) = match &dialog {
-            ConfirmDialog::DeleteProject { index, name } => {
+        let message = match &dialog {
+            ConfirmDialog::DeleteProject { name, .. } => {
                 confirm_label = "确定";
-                (format!("确定删除项目「{name}」吗？"), *index)
+                format!("确定删除项目「{name}」吗？")
             }
             ConfirmDialog::RelaunchSession { title, reason, .. } => {
                 confirm_label = "重新打开";
-                (
-                    format!("终端页签「{title}」已崩溃（{reason}），已隔离并关闭。要重新打开它吗？"),
-                    0,
-                )
+                format!("终端页签「{title}」已崩溃（{reason}），已隔离并关闭。要重新打开它吗？")
             }
-            ConfirmDialog::CloseRunning { title, .. } => {
-                confirm_label = "仍要关闭";
-                (
-                    format!("终端页签「{title}」仍在运行，关闭会终止其中的进程。确定关闭吗？"),
-                    0,
-                )
+            ConfirmDialog::TabOperation { op, title, running, count, .. } => {
+                let state = if *running { "运行中" } else { "未运行/已空闲" };
+                match op {
+                    TabOp::CloseOne => {
+                        confirm_label = "仍要关闭";
+                        if *running {
+                            format!("终端页签「{title}」当前状态：{state}。关闭会终止其中的进程，确定关闭吗？")
+                        } else {
+                            format!("终端页签「{title}」当前状态：{state}。确定关闭该页签吗？")
+                        }
+                    }
+                    TabOp::CloseMany(scope) => {
+                        confirm_label = "仍要关闭";
+                        let scope_name = match scope {
+                            CloseScope::All => "全部会话页签",
+                            CloseScope::Left => "左侧会话页签",
+                            CloseScope::Right => "右侧会话页签",
+                        };
+                        let run_tip = if *running { "，其中有运行中的会话，关闭会终止进程" } else { "" };
+                        format!("将关闭{scope_name}（共 {count} 个）{run_tip}。确定继续吗？")
+                    }
+                    TabOp::Restart => {
+                        confirm_label = "仍要重启";
+                        if *running {
+                            format!("终端页签「{title}」当前状态：{state}。重启会终止当前进程并重新启动，确定继续吗？")
+                        } else {
+                            format!("终端页签「{title}」当前状态：{state}。确定重新启动该页签吗？")
+                        }
+                    }
+                    TabOp::SwitchCommand(cmd) => {
+                        confirm_label = "仍要切换";
+                        if *running {
+                            format!("终端页签「{title}」当前状态：{state}。切换命令会终止当前进程并以「{cmd}」重启，确定继续吗？")
+                        } else {
+                            format!("终端页签「{title}」当前状态：{state}。确定切换为「{cmd}」并重启该页签吗？")
+                        }
+                    }
+                }
             }
         };
         let mut yes = false;
@@ -8679,29 +8816,13 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                 ConfirmDialog::RelaunchSession { dir, title, .. } => {
                     self.relaunch_session(dir, title)
                 }
-                ConfirmDialog::CloseRunning { index, title, dir } => {
-                    // 弹窗期间别的页签可能被关/重排，按标题+目录找回目标，
-                    // 别让确认按钮杀掉已经挪到这个下标的另一个会话。
-                    let target = self
-                        .tabs
-                        .get(index)
-                        .is_some_and(|t| {
-                            matches!(t, Tab::Session(s) if s.title == title && s.dir == dir)
-                        })
-                        .then_some(index)
-                        .or_else(|| {
-                            self.tabs.iter().position(|t| {
-                                matches!(t, Tab::Session(s) if s.title == title && s.dir == dir)
-                            })
-                        });
-                    if let Some(i) = target {
-                        self.close_session(i);
-                    }
+                ConfirmDialog::TabOperation { op, index, title, dir, .. } => {
+                    self.apply_tab_op(op, index, &title, &dir);
                 }
             }
         } else if !no {
             self.confirm = Some(dialog);
-        } else if matches!(dialog, ConfirmDialog::CloseRunning { .. }) {
+        } else if matches!(dialog, ConfirmDialog::TabOperation { .. }) {
             // 弹窗期间屏蔽了终端焦点，取消后得把键盘还给当前终端。
             self.refresh_focus();
         }
@@ -9328,11 +9449,11 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                     // catch_unwind 捕获后关闭该页签，整个软件继续运行。
                     let dark = self.effective_dark();
                     let gpu_accel = self.config.settings.gpu_accel;
-                    // 设置浮层/双击关闭确认打开时终端不得抢焦点/吞键盘：
+                    // 设置浮层/页签操作确认打开时终端不得抢焦点/吞键盘：
                     // 前者输入框会打不了字，后者的 Esc/Enter 会被焦点锁吞掉。
                     // 其他确认弹窗（删除项目/崩溃重开）保持原有焦点行为。
                     let overlay_open = self.settings_open
-                        || matches!(self.confirm, Some(ConfirmDialog::CloseRunning { .. }));
+                        || matches!(self.confirm, Some(ConfirmDialog::TabOperation { .. }));
                     let mut term_focused_eff = self.term_focused && !overlay_open;
                     let status = &mut self.status;
                     let wheel = &self.wheel;
