@@ -1245,38 +1245,9 @@ fn download_update(
     Err(format!("所有下载源失败：{}", parts.join("；")))
 }
 
-/// GitHub Release 检查/下载加速镜像（前缀拼接原始 github.com 或
-/// api.github.com 直链，如 {mirror}https://github.com/...）。大陆直连 GitHub
-/// 慢/被墙，镜像 CDN 缓存、延迟低；检查更新时镜像逐个探查、谁先答对谁赢；
-/// 下载则逐链尝试、挂了自动跳下一条，镜像全不行才走 PS 通道与原始直链。
-/// 列表换成当前可用即可，多放几个零成本、坏节点自动跳过。
-// 镜像列表是「加速前缀池」而非命运列表：检查更新/下载都按池顺序**逐个**试，
-// 连接失败与坏文件（错误页/截断）都被即时剔除记错并轮到下一条——所以越多越稳，
-// 坏节点只是多花自己那一份 connect 超时。池内包含踩点验证过数量级的常见国内
-// 加速：热门前缀代理、jsDelivr CDN 之外的家 gh-proxy 系。个别历史 403/超时/
-// 证书过期的源保留在池里：连通状态随时变化，哪家活了立即自动启用。
-//
-// **别再改回“一源一线程全部并发”**（事故：整轮提示「所有下载源下载失败」）。
-// 一次检查/下载同时打 8 个镜像 + 直连 + PS ≈ 10 条并行请求 + 10 份镜像同时
-// 拉同一个 60MB 文件：
-//  1. api.github.com 匿名调用按 IP 限流 60 次/小时，一次扇出等于把配额一下
-//     花光，403/429 让整片源同时躺平（检查更新与资产表都靠它）；
-//  2. 带宽被 N 份平分，每份都可能跌破 `--speed-limit 4096 --speed-time 8`
-//     的速度地板 → **全部候选在同一个判定下被判死**，正好就是「所有下载源
-//     下载失败」；单源独享带宽时它下得飞快；
-//  3. “谁先回谁赢”让一个答非所问 / 报错页的源最容易被当赢家。
-// 现在一条一条来：请求与带宽都独占，第一个成功的即胜出。
-const GH_MIRRORS: &[&str] = &[
-    "https://gh-proxy.com/",   // 热门前缀代理（实测 3.8MB/s，最快）
-    "https://ghfast.top/",     // gh-proxy 系，同量级（实测 3.8MB/s）
-    "https://gh-proxy.net/",   // 同系备用：答 200 但常常是几百字节的报错页（靠产物校验剔掉）
-    "https://ghps.cc/",        // 极速代理：会 302 到 56yy.com 的 HTML 页（同上，靠校验剔掉）
-    "https://ghproxy.net/",    // ghproxy 系：能用但慢（实测 ~0.5MB/s，13MB 要 25s）
-    // 已实测死链、已从池里移除（每条要白占一份 connect 超时，全挂时纯浪费 15s）：
-    //   https://mirror.ghproxy.com/   连接超时 5s（老 ghproxy 系早已停运）
-    //   https://gh.llkk.cc/           Recv failure: Connection was reset
-    //   https://github.moeyy.xyz/     连接超时 5s
-];
+/// 下载/检查更新走直连：不经过 gh-proxy 等第三方镜像代理（用户要求）。
+// 保留常量形状：相关探查/下载链代码仍按“池(可空) + 直连/PS 兜底”统一构建。
+const GH_MIRRORS: &[&str] = &[];
 
 /// 下载分片的指纹（FNV-1a 64 → 8 位十六进制）：分片文件名里必须带上它。
 ///
@@ -1348,8 +1319,7 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-/// 把一条资产直链铺成候选链：国内镜像池（GH_MIRRORS 前缀）→ PS WinHTTP →
-/// curl 直连。**顺序即优先级**，逐个尝试（见 download_chain）。
+/// 把一条资产直链铺成候选链：直连（+ Windows 下 PS WinHTTP）逐个尝试。
 fn candidate_chains(url: &str) -> Vec<Chain> {
     let mut out: Vec<Chain> = GH_MIRRORS
         .iter()
@@ -1389,7 +1359,7 @@ const DL_POOL_BUDGET: u64 = 20;
 /// 把某个候选链的单个 URL 下载到 dest_dir/{asset}.{fp}.c{i}.new，下完且过校验
 /// 才 promote 为 {asset}.{fp}.new。返回 Ok(产物路径) 或 Err(具体失败原因)。
 ///
-/// 同一份产物的候选链（国内镜像 × 8 → PS WinHTTP → curl 直连）**逐个尝试**，
+/// 同一份产物的候选链（PS WinHTTP → curl 直连）**逐个尝试**，
 /// 一次只跑一条：请求与带宽都独占它，第一个下成功且过校验的即胜出。不是并发——
 /// 事故「所有下载源下载失败」正是并发扇出造成的（见 GH_MIRRORS 上方说明：
 /// 同时打 10 条请求撞 API 限流；带宽被平分后每条都跌破速度地板，一起被判死）。
@@ -10953,9 +10923,9 @@ mod update_tests {
             assert!(!a.name.contains(bad), "name 字段含路径分隔符 {bad:?}：{}", a.name);
         }
         assert!(a.name.ends_with(".exe") && !a.name.contains("github.com"));
-        // 拼镜像前缀后必须仍是「镜像 + 直链」，而不是「镜像 + 文件名」。
+        // 候选链必须仍是可请求的完整直链（不走代理前缀）。
         let chained = candidate_chains(&a.url);
-        assert_eq!(chained[0].url, format!("{}{}", GH_MIRRORS[0], a.url));
+        assert!(chained.iter().all(|c| c.url == a.url));
     }
 
     #[test]
