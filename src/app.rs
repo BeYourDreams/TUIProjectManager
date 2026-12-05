@@ -238,6 +238,8 @@ pub enum ConfirmDialog {
         /// CloseMany 时命中的会话数。
         count: usize,
     },
+    /// 关闭软件时仍有运行中的会话，需二次确认。
+    CloseApp { running: usize },
 }
 
 /// 页签栏点击/右键菜单产生的动作。
@@ -3375,6 +3377,8 @@ pub struct ClientApp {
     tool_cancel: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub input: Option<InputDialog>,
     pub confirm: Option<ConfirmDialog>,
+    /// 用户已确认关闭应用（用于放行 close_requested）。
+    close_confirmed: bool,
     redraw_tx: std::sync::mpsc::SyncSender<()>,
     /// 主题切换后的延迟全量重绘时刻：立即清缓存之外，等子进程重绘尘埃落定
     /// 后（约 100ms）再清一遍所有会话缓存并强制整帧，兜住晚到的脏状态。
@@ -4086,6 +4090,7 @@ impl ClientApp {
                 .collect(),
             input: None,
             confirm: None,
+            close_confirmed: false,
             check_tx,
             update_rx,
             tool_tx,
@@ -4645,6 +4650,7 @@ fn strip_geom_for_frame(
             Ok(_) => {
                 // Windows 下子进程不随父进程退出而终止，先起新进程再关自身。
                 // 正常退出路径会触发配置（窗口位置/大小）保存。
+                self.close_confirmed = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => {
@@ -4862,6 +4868,10 @@ fn strip_geom_for_frame(
             self.config.settings.done_quiet_ms,
         );
         icon != ICON_EMPTY
+    }
+
+    fn running_tab_count(&self) -> usize {
+        (0..self.tabs.len()).filter(|&i| self.tab_is_running(i)).count()
     }
 
     /// 统一入口：验证页签状态后弹二次确认（x/双击/关闭菜单/重启/切换命令共用）。
@@ -8785,6 +8795,10 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                     }
                 }
             }
+            ConfirmDialog::CloseApp { running } => {
+                confirm_label = "仍要退出";
+                format!("当前有 {running} 个终端页签正在运行，退出会终止其中的进程。确定退出吗？")
+            }
         };
         let mut yes = false;
         let mut no = false;
@@ -8819,10 +8833,14 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                 ConfirmDialog::TabOperation { op, index, title, dir, .. } => {
                     self.apply_tab_op(op, index, &title, &dir);
                 }
+                ConfirmDialog::CloseApp { .. } => {
+                    self.close_confirmed = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         } else if !no {
             self.confirm = Some(dialog);
-        } else if matches!(dialog, ConfirmDialog::TabOperation { .. }) {
+        } else if matches!(dialog, ConfirmDialog::TabOperation { .. } | ConfirmDialog::CloseApp { .. }) {
             // 弹窗期间屏蔽了终端焦点，取消后得把键盘还给当前终端。
             self.refresh_focus();
         }
@@ -8879,6 +8897,17 @@ impl eframe::App for ClientApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 关闭软件：有运行中的页签时先确认，避免误关丢会话。
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
+            let running = self.running_tab_count();
+            if running > 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !matches!(self.confirm, Some(ConfirmDialog::CloseApp { .. })) {
+                    self.confirm = Some(ConfirmDialog::CloseApp { running });
+                }
+            }
+        }
+
         // 定期静默检查更新：每 UPDATE_CHECK_INTERVAL 一次（空闲心跳 500ms，
         // 所以准点到；不弹窗，结果只进状态栏）。
         if self.last_update_check.elapsed() >= UPDATE_CHECK_INTERVAL {
@@ -9453,7 +9482,10 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                     // 前者输入框会打不了字，后者的 Esc/Enter 会被焦点锁吞掉。
                     // 其他确认弹窗（删除项目/崩溃重开）保持原有焦点行为。
                     let overlay_open = self.settings_open
-                        || matches!(self.confirm, Some(ConfirmDialog::TabOperation { .. }));
+                        || matches!(
+                            self.confirm,
+                            Some(ConfirmDialog::TabOperation { .. } | ConfirmDialog::CloseApp { .. })
+                        );
                     let mut term_focused_eff = self.term_focused && !overlay_open;
                     let status = &mut self.status;
                     let wheel = &self.wheel;
@@ -10691,6 +10723,7 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             tool_cancel: Vec::new(),
             input: None,
             confirm: None,
+            close_confirmed: false,
             redraw_tx: std::sync::mpsc::sync_channel(1).0,
             theme_settle_at: None,
             drag_tab: None,
