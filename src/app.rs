@@ -637,34 +637,116 @@ fn curl_bin() -> &'static str {
     "curl"
 }
 
-/// 强制直连：给子进程挂上「不走任何代理」的全部开关。
-///
-/// 三层保险（用户要求：下载时不带任何代理）：
-///  1. `--noproxy '*'`：curl 侧通配直连（curlrc 已被 `-q` 禁掉，这里再挡一层）；
-///  2. `env_remove` 清掉 http_proxy/https_proxy/all_proxy（含大写）：环境变量
-///     这条道也堵死，将来换传输层也不会凭空捡起代理；
-///  3. PS 通道在脚本里置 `[Net.WebRequest]::DefaultWebProxy = $null`
-///     （Invoke-WebRequest 走系统代理，WinPS 没有 `--noproxy` 那种开关）。
-///
-/// 为什么全禁而不是「有代理更好」：镜像池 10 条链若都被同一个代理端口串起来
-/// 限速，会一起跌破 `--speed-limit 4096 --speed-time 8` 的速度地板 → 集体被判
-/// 死，复现「所有下载源下载失败」；本机也确有 Clash 残留配置的病史。
-fn direct(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    cmd.arg("--noproxy").arg("*");
-    for k in [
-        "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
-        "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-    ] {
-        cmd.env_remove(k);
+/// 自动网络模式：检测到本机可用代理则走代理，否则直连。
+/// ponytail: proxy wins when alive (local Clash/Steam++ etc.); dead localhost proxy falls back to direct, avoiding stale-proxy hangs.
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() { return None; }
+    // Registry ProxyServer can be "host:port" or "http=host:port;https=host:port"
+    let pick = if s.contains('=') {
+        s.split(';')
+            .find_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                let k = k.trim().to_ascii_lowercase();
+                (k == "https" || k == "http").then(|| v.trim().to_string())
+            })
+            .or_else(|| s.split(';').next().and_then(|p| p.split_once('=').map(|(_, v)| v.trim().to_string())))
+    } else {
+        Some(s.to_string())
+    }?;
+    let pick = pick.trim();
+    if pick.is_empty() { return None; }
+    let url = if pick.contains("://") { pick.to_string() } else { format!("http://{pick}") };
+    Some(url)
+}
+
+fn proxy_port_open(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.trim_matches(|c| c == '[' || c == ']'), p.parse::<u16>().unwrap_or(0))
+    } else {
+        (authority, 0)
+    };
+    if port == 0 || host.is_empty() { return false; }
+    let addr = format!("{host}:{port}");
+    use std::net::ToSocketAddrs;
+    let Ok(mut addrs) = addr.to_socket_addrs() else { return false; };
+    let Some(addr) = addrs.next() else { return false; };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
+
+fn detect_proxy_url() -> Option<String> {
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            if let Some(u) = normalize_proxy_url(&v) { return Some(u); }
+        }
     }
-    cmd
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"]);
+        cmd.creation_flags(0x08000000);
+        if let Ok(out) = cmd.output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let enabled = s.lines().any(|l| l.contains("ProxyEnable") && l.trim_end().ends_with("0x1"));
+            if enabled {
+                if let Some(line) = s.lines().find(|l| l.contains("ProxyServer")) {
+                    let val = line.split_whitespace().last().unwrap_or("");
+                    if let Some(u) = normalize_proxy_url(val) {
+                        let is_local = u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]");
+                        if !is_local || proxy_port_open(&u) { return Some(u); }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn net_proxy() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let p = detect_proxy_url();
+        if let Some(u) = &p {
+            let is_local = u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]");
+            if is_local && !proxy_port_open(u) {
+                log_update(&format!("检测到本地代理 {u} 但端口不可达，改用直连"));
+                return None;
+            }
+            log_update(&format!("使用系统代理: {u}"));
+        } else {
+            log_update("未检测到系统代理，直连");
+        }
+        p
+    }).as_deref()
+}
+
+/// 给 curl/子进程应用网络模式。返回是否走代理。
+fn apply_net_mode(cmd: &mut std::process::Command, proxy: Option<&str>) -> bool {
+    if let Some(proxy) = proxy {
+        cmd.arg("--proxy").arg(proxy);
+        true
+    } else {
+        cmd.arg("--noproxy").arg("*");
+        for k in [
+            "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
+            "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        ] {
+            cmd.env_remove(k);
+        }
+        false
+    }
+}
+
+fn apply_net(cmd: &mut std::process::Command) -> bool {
+    apply_net_mode(cmd, net_proxy())
 }
 
 /// 用 curl 请求 URL 并把响应体取回内存（自更新与工具资产表探查共用）。
-/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（曾有残留 Clash 127.0.0.1:7897
-/// 代理配置导致所有 curl 走指定端口、检查更新一律网络错误），且 `direct()` 把
-/// 环境/系统代理一并清掉——**任何机器上的任何代理配置都不参与**。connect_timeout
-/// / max_time（秒）由调用方决定。
+/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络模式由
+/// `apply_net()` 按本机系统代理自动判断：有可用代理则走代理，否则直连。
 fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new(curl_bin());
     let ct = connect_timeout.to_string();
@@ -674,7 +756,7 @@ fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, S
         "-q", "-s", "-f", "-L", "--connect-timeout", &ct, "--max-time", &mt, "--ssl-no-revoke",
         "-H", "User-Agent: TUIProjectManager",
     ]);
-    direct(&mut cmd);
+    apply_net(&mut cmd);
     cmd.arg(url);
     #[cfg(windows)]
     {
@@ -701,7 +783,7 @@ fn fetch_tag_html(url: &str, connect_timeout: u64, max_time: u64) -> Result<Stri
         "--connect-timeout", &ct, "--max-time", &mt, "--ssl-no-revoke",
         "-H", "User-Agent: TUIProjectManager",
     ]);
-    direct(&mut cmd);
+    apply_net(&mut cmd);
     cmd.arg(url);
     // GUI 程序 spawn 控制台程序（curl.exe）会闪一个黑窗口：
     // CREATE_NO_WINDOW 让子进程不分配控制台，彻底消除。
@@ -725,8 +807,11 @@ fn ps_run(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("powershell");
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-        cmd.env_remove(k);
+    // 跟随系统代理自动判断：无代理时清掉残留 env 代理，避免死代理卡住。
+    if net_proxy().is_none() {
+        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            cmd.env_remove(k);
+        }
     }
     let out = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -745,12 +830,18 @@ fn ps_run(script: &str) -> Result<String, String> {
 /// 主力源。tag 探查与资产表探查共用它，取回来的正文由调用方的 parse 决定怎么用。
 #[cfg(windows)]
 fn ps_fetch_body(url: &str, timeout_secs: u64) -> Result<String, String> {
+    let (proxy_setup, proxy_arg) = match net_proxy() {
+        Some(p) => (String::new(), format!(" -Proxy '{p}'")),
+        None => ("[System.Net.WebRequest]::DefaultWebProxy=$null; ".to_string(), " -Proxy $null".to_string()),
+    };
     let script = format!(
         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
          $ErrorActionPreference='Stop'; \
-         [System.Net.WebRequest]::DefaultWebProxy=$null;          (Invoke-WebRequest -Uri '{url}' -Headers @{{'User-Agent'='TUIProjectManager'}} -TimeoutSec {t} -UseBasicParsing -Proxy $null).Content",
+         {proxy_setup}(Invoke-WebRequest -Uri '{url}' -Headers @{{'User-Agent'='TUIProjectManager'}} -TimeoutSec {t} -UseBasicParsing{proxy_arg}).Content",
         url = url,
         t = timeout_secs,
+        proxy_setup = proxy_setup,
+        proxy_arg = proxy_arg,
     );
     ps_run(&script)
 }
@@ -1132,7 +1223,7 @@ fn download_update(
             "-q", "-s", "-f", "--connect-timeout", "8", "--ssl-no-revoke",
             "-H", "User-Agent: TUIProjectManager",
         ]);
-        direct(&mut api_cmd);
+        apply_net(&mut api_cmd);
         api_cmd.arg(&api_url);
         #[cfg(windows)]
         {
@@ -1245,7 +1336,7 @@ fn download_update(
     Err(format!("所有下载源失败：{}", parts.join("；")))
 }
 
-/// 下载/检查更新走直连：不经过 gh-proxy 等第三方镜像代理（用户要求）。
+/// 下载/检查更新网络模式：自动检测本机系统代理（可用则走代理，否则直连）；不经过 gh-proxy 等第三方镜像代理。
 // 保留常量形状：相关探查/下载链代码仍按“池(可空) + 直连/PS 兜底”统一构建。
 const GH_MIRRORS: &[&str] = &[];
 
@@ -1416,17 +1507,23 @@ fn download_chain(
         let mut cmd = if ch.ps {
             let mut c = std::process::Command::new("powershell");
             c.args(["-NoProfile", "-NonInteractive", "-Command"]);
-            for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-                c.env_remove(k);
-            }
+            let (proxy_setup, proxy_arg) = match net_proxy() {
+                Some(p) => (String::new(), format!(" -Proxy '{}'", p.replace("'", "''"))),
+                None => {
+                    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                        c.env_remove(k);
+                    }
+                    ("[System.Net.WebRequest]::DefaultWebProxy=$null; ".to_string(), " -Proxy $null".to_string())
+                }
+            };
             let script = format!(
-                // DefaultWebProxy=$null：Invoke-WebRequest 默认读系统代理，这里
-                // 先置空再发请求，PS 通道也不带代理（与 curl 的 direct() 对齐）。
-                "$ErrorActionPreference='Stop'; [System.Net.WebRequest]::DefaultWebProxy=$null; \
+                "$ErrorActionPreference='Stop'; {proxy_setup}\
                  Invoke-WebRequest -Uri '{url}' -Headers @{{'User-Agent'='TUIProjectManager'}} \
-                 -TimeoutSec 120 -OutFile '{dest}' -UseBasicParsing",
-                url = ch.url.replace('\'', "''"),
+                 -TimeoutSec 120 -OutFile '{dest}' -UseBasicParsing{proxy_arg}",
+                url = ch.url.replace("'", "''"),
                 dest = tmp_str,
+                proxy_setup = proxy_setup,
+                proxy_arg = proxy_arg,
             );
             c.arg(script);
             c
@@ -1438,12 +1535,11 @@ fn download_chain(
                 "--connect-timeout", ct,
                 // 传输停滞判死：持续 <4KB/s 达 8s 中止本候选，轮到下一条链。
                 "--speed-limit", "4096", "--speed-time", "8",
-                // 直连：`direct()` 禁掉环境/系统代理（历史坑 3a70473 的
-                // .curlrc 残留由 -q 挡），镜像池 10 条链不串同一个代理端口。
+                // 网络模式自动判断：有可用本机代理则走代理，否则直连（-q 挡 curlrc 残留）。
                 "-H", "User-Agent: TUIProjectManager",
                 "-o", tmp.to_str().unwrap_or("update.exe.new"),
             ]);
-            direct(&mut c);
+            apply_net(&mut c);
             // 断点续传：上次遗留的同指纹分片非空则续传（PS 无续传，直接覆盖重下）。
             // 已知总字节数时分片不可能比它还大——那就是别的批次残留/拼坏的，
             // 删掉重下，绝不拿它当续传起点。
@@ -10771,7 +10867,7 @@ mod vscode_tests {
 #[cfg(all(test, windows))]
 mod update_tests {
     use super::{
-        asset_table_from_json, assets_from_html, candidate_chains, direct, exe_asset_from_html,
+        apply_net_mode, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
         extract_zip, fetch_release_assets, fetch_release_list, find_exe_in_stage,
         is_plausible_tag, parse_release_list, parse_tag, download_tool_archive,
         parse_version_token, pick_release_tag_with_assets, pick_tool_assets, purge_other_shards,
@@ -10864,30 +10960,26 @@ mod update_tests {
         }
     }
 
-    /// 回归锁：下载/探查一律**不带任何代理**（用户要求）。两层都要在：
-    /// curl 侧的 `--noproxy *`，以及环境变量被清干净（否则改个传输层/换个
-    /// 工具就又走代理了）。
+    /// 回归锁：网络模式自动判断——无可用代理时直连（--noproxy + 清 env），有代理时走代理。
     #[test]
-    fn downloads_never_use_proxy() {
+    fn downloads_net_mode_auto() {
+        // direct mode
         let mut c = std::process::Command::new("curl");
-        direct(&mut c);
-        let args: Vec<String> = c
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let i = args.iter().position(|a| a == "--noproxy").expect("必须带 --noproxy");
+        assert!(!apply_net_mode(&mut c, None));
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--noproxy").expect("直连必须带 --noproxy");
         assert_eq!(args.get(i + 1).map(String::as_str), Some("*"));
-        for k in [
-            "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-        ] {
-            // env_remove 的效果是「键仍在、值被抹成 None」。
-            assert!(
-                c.get_envs()
-                    .filter(|(k2, _)| k2.to_string_lossy() == k)
-                    .all(|(_, v)| v.is_none()),
-                "环境变量 {k} 必须从子进程环境里去掉"
-            );
+        assert!(!args.iter().any(|a| a == "--proxy"));
+        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert!(c.get_envs().filter(|(k2, _)| k2.to_string_lossy() == k).all(|(_, v)| v.is_none()), "{k} must be removed");
         }
+        // proxy mode
+        let mut p = std::process::Command::new("curl");
+        assert!(apply_net_mode(&mut p, Some("http://127.0.0.1:7897")));
+        let pargs: Vec<String> = p.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let pi = pargs.iter().position(|a| a == "--proxy").expect("代理模式必须带 --proxy");
+        assert_eq!(pargs.get(pi + 1).map(String::as_str), Some("http://127.0.0.1:7897"));
+        assert!(!pargs.iter().any(|a| a == "--noproxy"));
     }
 
     /// unlock_exe 把运行映像改名成 {name}.running，替换/重启目标必须去掉后缀
