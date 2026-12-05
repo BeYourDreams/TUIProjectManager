@@ -4921,6 +4921,7 @@ fn strip_geom_for_frame(
     }
 
     /// 页签会话是否仍在运行（用于二次确认文案）。
+    /// 仅 🔄/加载/❓/⚠ 视为“运行中”需要确认；✅/空闲不打断（与“空闲不二次确认”一致）。
     fn tab_is_running(&self, idx: usize) -> bool {
         let Some(Tab::Session(s)) = self.tabs.get(idx) else { return false };
         if s.exited.load(Ordering::Acquire) {
@@ -4933,7 +4934,7 @@ fn strip_geom_for_frame(
             now_ms,
             self.config.settings.done_quiet_ms,
         );
-        icon != ICON_EMPTY
+        matches!(icon, ICON_BUSY | ICON_BLOCKED | ICON_WARN)
     }
 
     fn running_tab_count(&self) -> usize {
