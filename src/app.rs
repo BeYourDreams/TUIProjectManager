@@ -4844,7 +4844,7 @@ fn strip_geom_for_frame(
         (0..self.tabs.len()).filter(|&i| self.tab_is_running(i)).count()
     }
 
-    /// 统一入口：验证页签状态后弹二次确认（x/双击/关闭菜单/重启/切换命令共用）。
+    /// 统一入口：验证页签状态；运行中弹确认，空闲直接执行。
     fn request_tab_op(&mut self, op: TabOp, index: usize) {
         match &op {
             TabOp::CloseMany(scope) => {
@@ -4859,6 +4859,11 @@ fn strip_geom_for_frame(
                     Some(Tab::Placeholder { title }) => (title.clone(), String::new()),
                     _ => (String::new(), String::new()),
                 };
+                // ponytail: idle targets need no confirmation; running ones still do (data-loss guard).
+                if !running {
+                    self.apply_tab_op(op, index, &title, &dir);
+                    return;
+                }
                 self.confirm = Some(ConfirmDialog::TabOperation {
                     op,
                     index,
@@ -4884,6 +4889,10 @@ fn strip_geom_for_frame(
                     }
                 }
                 let running = self.tab_is_running(index);
+                if !running {
+                    self.apply_tab_op(op, index, &title, &dir);
+                    return;
+                }
                 self.confirm = Some(ConfirmDialog::TabOperation {
                     op,
                     index,
@@ -5971,7 +5980,7 @@ let s = TAB_GAP;
                     self.current = i;
                     self.refresh_focus();
                 }
-                // x / 双击 / 关闭菜单 / 重启 / 切换命令：统一先验状态再二次确认。
+                // x / 双击 / 关闭菜单 / 重启 / 切换命令：运行中确认，空闲直接执行。
                 TabAction::Close(i) | TabAction::DoubleClose(i) => {
                     self.request_tab_op(TabOp::CloseOne, i)
                 }
