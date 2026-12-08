@@ -246,8 +246,6 @@ pub enum ConfirmDialog {
 enum TabAction {
     Activate(usize),
     Close(usize),
-    /// 双击页签正文：空闲会话直接关，运行中的先弹确认。
-    DoubleClose(usize),
     CloseAll,
     CloseLeft(usize),
     CloseRight(usize),
@@ -5838,19 +5836,14 @@ let icon = tab_icon_from_snap(
                     // 否则终端里一次误落的回车就能把当前页签切走/关掉。
                     let pos = ui.ctx().pointer_interact_pos();
                     let on_close = pos.is_some_and(|p| close_rect.contains(p));
-                    let double_click = resp.double_clicked();
                     if resp.clicked_by(egui::PointerButton::Primary) {
                         // 指针按在 × 上 —— 关闭；否则 —— 激活。即便已激活也推送 Activate，
                         // 让「输出结束」对号在点击当前页签时也能被清除。
                         if on_close {
                             actions.push(TabAction::Close(i));
-                        } else if !double_click {
-                            // 双击的第二击不再激活：这个页签马上就要关掉。
+                        } else {
                             actions.push(TabAction::Activate(i));
                         }
-                    }
-                    if double_click && !on_close {
-                        actions.push(TabAction::DoubleClose(i));
                     }
                     // 右键页签弹出菜单：打开目录 / 在 VSCode 打开（整块右键都响应）。
                     resp.context_menu(|ui| {
@@ -6077,8 +6070,8 @@ let s = TAB_GAP;
                     self.current = i;
                     self.refresh_focus();
                 }
-                // x / 双击 / 关闭菜单 / 重启 / 切换命令：运行中确认，空闲直接执行。
-                TabAction::Close(i) | TabAction::DoubleClose(i) => {
+                // x / 关闭菜单 / 重启 / 切换命令：运行中确认，空闲直接执行。
+                TabAction::Close(i) => {
                     self.request_tab_op(TabOp::CloseOne, i)
                 }
                 TabAction::CloseAll => self.request_tab_op(TabOp::CloseMany(CloseScope::All), 0),
