@@ -853,7 +853,7 @@ const SELF_REPO_PAGE: &str = "https://github.com/BeYourDreams/TUIProjectManager"
 /// 探查源的**正文形态**：既决定「怎么把正文取回来」，也决定「正文里挖什么」。
 ///
 /// 这套枚举 + 下面的 Probe/probe_first 就是「检查更新」的镜像源下载逻辑本身，
-/// pi / opencode 的资产表探查直接复用它（同一份 GH_MIRRORS、同一份 PS 通道、
+/// pi / opencode 的资产表探查直接复用它（同一份镜像池、同一份 PS 通道、
 /// 同一套「逐个尝试」调度），不再各写一串只直连 api.github.com 的取数逻辑。
 #[derive(Clone, Copy)]
 enum ProbeKind {
@@ -879,7 +879,7 @@ struct Probe {
     kind: ProbeKind,
     /// 走 PowerShell WinHTTP（独立网络栈 + 系统代理），curl 崩溃/被墙时绕过。
     ps: bool,
-    /// 属 GH_MIRRORS 加速池（挂了零成本的一档）：串行下可按 PROBE_POOL_BUDGET
+    /// 属镜像加速池（挂了零成本的一档）：串行下可按 PROBE_POOL_BUDGET
     /// 提前跳过剩下的池内源，直连/PS 通道则永远试到底。
     pool: bool,
     /// 连接超时 / 总超时（秒）。
@@ -941,7 +941,7 @@ fn probe_body(p: &Probe) -> Result<String, String> {
     }
 }
 
-/// 拉取某个 repo 的最新 tag 的源表：GH_MIRRORS 国内镜像（每个前缀拼在
+/// 拉取某个 repo 的最新 tag 的源表：配置镜像（每个前缀拼在
 /// api.github.com 直链前）、GitHub HTML 302（免 API 限流）、GitHub API
 /// （可能限流）以及 PS WinHTTP 通道（curl 崩溃/失败时的绕过源）。
 /// **这里曾经有一个 jsDelivr 源（`data.jsdelivr.com/v1/packages/gh/{repo}`），
@@ -962,29 +962,30 @@ fn probe_body(p: &Probe) -> Result<String, String> {
 ///
 /// 镜像一律 `.pool()` 标记：逐个尝试时它们是「快赢的一档」，预算用尽就跳过
 /// 剩下的，把时间留给直连/PS 通道（见 probe_first）。
-fn tag_probes(repo: &str) -> Vec<Probe> {
+fn tag_probes(repo: &str, src: &UpdateSources) -> Vec<Probe> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let html_url = format!("https://github.com/{repo}/releases/latest");
 
     let gh_api: fn(&serde_json::Value) -> Option<String> =
         |v| v["tag_name"].as_str().map(str::to_string);
     let mut sources: Vec<Probe> = Vec::new();
-    for m in GH_MIRRORS {
+    for m in src.active_mirrors() {
         sources.push(
             Probe::new(m, format!("{m}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool(),
         );
     }
-    sources.push(Probe::new("GitHub HTML", html_url.clone(), ProbeKind::HtmlTag, 6, 12));
-    sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12));
-    // PowerShell 通道（独立 WinHTTP 网络栈，吃系统代理）：curl 失败/崩溃时仍可
-    // 检查更新。实测本机直连 api.github.com 1.1s 可达；不读任何代理端口。
-    #[cfg(windows)]
-    {
-        sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps());
-        sources.push(Probe::new("PS HTML", html_url, ProbeKind::HtmlTag, 8, 15).via_ps());
+    if src.use_direct {
+        sources.push(Probe::new("GitHub HTML", html_url.clone(), ProbeKind::HtmlTag, 6, 12));
+        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12));
+        // PS 通道（独立 WinHTTP 网络栈，吃系统代理）兜底。
+        #[cfg(windows)]
+        {
+            sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps());
+            sources.push(Probe::new("PS HTML", html_url, ProbeKind::HtmlTag, 8, 15).via_ps());
+        }
+        #[cfg(not(windows))]
+        let _ = (api_url, html_url);
     }
-    #[cfg(not(windows))]
-    let _ = (api_url, html_url);
     sources
 }
 
@@ -1080,8 +1081,8 @@ fn parse_tag(p: &Probe, body: &str) -> Result<String, String> {
 /// 请求同样从限流池里扣，撞到 403/429 就整片源同时躺平；何况并发时**谁先回谁赢**，
 /// 一个答非所问的源照样能抢跑。现在一个一个来，谁先成用谁，请求数降到个位数，
 /// 限流基本碰不到；代价是全挂时要多花几份超时，由 PROBE_POOL_BUDGET 兜住。
-fn fetch_latest_tag(repo: &str) -> Result<String, String> {
-    let (_desc, tag) = probe_first(repo, tag_probes(repo), parse_tag)?;
+fn fetch_latest_tag(repo: &str, src: &UpdateSources) -> Result<String, String> {
+    let (_desc, tag) = probe_first(repo, tag_probes(repo, src), parse_tag)?;
     log_update(&format!("检查更新 {repo} 最新 tag: {tag}"));
     Ok(tag)
 }
@@ -1089,7 +1090,7 @@ fn fetch_latest_tag(repo: &str) -> Result<String, String> {
 /// 所有源**逐个**探查、先成功先得：按源表顺序一个一个试，任一源取回正文且
 /// parse 成功即胜出，剩下的不再取数（全败时逐条记日志）。返回 (胜出源名, 值)。
 ///
-/// 这是「检查更新」与「工具下载」共用的取数骨架：GH_MIRRORS 前缀镜像、
+/// 这是「检查更新」与「工具下载」共用的取数骨架：镜像前缀、
 /// GitHub 直连、PowerShell WinHTTP 三类通道在这里统一调度，新增数据源只需
 /// 往源表里加一条。parse 是 fn 指针（不捕获局部变量）。
 ///
@@ -1151,8 +1152,8 @@ fn probe_first<T>(
 }
 
 /// 拉取本软件自身最新版本号，生成状态栏消息 + 有新版本时的 tag。
-fn fetch_latest_release() -> (String, Option<String>) {
-    match fetch_latest_tag(SELF_REPO) {
+fn fetch_latest_release(src: &UpdateSources) -> (String, Option<String>) {
+    match fetch_latest_tag(SELF_REPO, src) {
         Ok(tag) => {
             let msg = version_message(&tag);
             if msg.contains("发现新版本") {
@@ -1184,6 +1185,7 @@ fn download_update(
     dest_dir: &Path,
     progress_tx: std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    src: &UpdateSources,
 ) -> Result<String, String> {
     // 从 GitHub Release 里找 exe 直链。优先级：expanded_assets 资产片段
     // （github.com CDN、无限流、比 api.github.com 更易连通，且真的带下载链接）
@@ -1200,7 +1202,7 @@ fn download_update(
     // 复用与「检查更新 / 工具下载」同一套镜像源探查：以前这段只裸 curl 直连
     // github.com，被墙时先白等 2×8s 再退到直拼直链，白白卡十几秒。
     // ponytail: 要百分比进度可另发一次 HEAD 取 Content-Length，或 API 仅补 size。
-    match fetch_self_exe_asset(tag) {
+    match fetch_self_exe_asset(tag, src) {
         Ok((src, info)) => {
             log_update(&format!(
                 "下载 源② HTML 命中（{src}）：{} ← {}",
@@ -1210,62 +1212,25 @@ fn download_update(
         }
         Err(e) => log_update(&format!("下载 源② HTML 全部源失败（转 API/直拼）：{e}")),
     }
-    // 源①（已降为最低优先级）：仅 HTML 拿不到时才问 API，成功可补字节数。
-    // 限流/被墙（curl HTTP 22）时此失败不再最先发生、不打头进错误汇总。
+    // 源①（最低优先级）：HTML 拿不到时走资产表探查（与检查更新同一套镜像源，镜像优先）。
     if exe_info.is_none() {
-        let api_url = format!(
-            "https://api.github.com/repos/BeYourDreams/TUIProjectManager/releases/tags/{tag}"
-        );
-        let mut api_cmd = std::process::Command::new(curl_bin());
-        api_cmd.args([
-            "-q", "-s", "-f", "--connect-timeout", "8", "--ssl-no-revoke",
-            "-H", "User-Agent: TUIProjectManager",
-        ]);
-        apply_net(&mut api_cmd);
-        api_cmd.arg(&api_url);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            api_cmd.creation_flags(0x08000000);
-        }
-        match api_cmd.output() {
-            Ok(o) if o.status.success() => {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
-                    for a in v["assets"].as_array().into_iter().flatten() {
-                        let Some(name) = a["name"].as_str() else { continue };
-                        if !name.ends_with(".exe") {
-                            continue;
-                        }
-                        let Some(url) = a["browser_download_url"].as_str() else { continue };
-                        exe_info = Some(ExeAsset {
-                            url: url.to_string(),
-                            name: name.to_string(),
-                            size: a["size"].as_u64().unwrap_or(0),
-                        });
-                        break;
-                    }
-                }
-                if exe_info.is_none() {
-                    api_err = Some("GitHub API 响应中没有 exe 资产".to_string());
-                    log_update("下载 源① API 成功但无 exe 资产");
-                }
-            }
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                let stderr = stderr.trim();
-                api_err = Some(if stderr.is_empty() {
-                    format!("GitHub API 请求失败（HTTP {}）", o.status.code().unwrap_or(0))
+        match fetch_release_assets(SELF_REPO, tag, src) {
+            Ok((src, table)) => {
+                let mut exe = table
+                    .iter()
+                    .find(|(n, _)| n.ends_with(".exe"))
+                    .map(|(name, (url, size))| (name.clone(), url.clone(), *size));
+                if let Some((name, url, size)) = exe.take() {
+                    log_update(&format!("下载 源① 资产表命中（{src}）：{name} ← {url}"));
+                    exe_info = Some(ExeAsset { url, name, size });
                 } else {
-                    format!("GitHub API 请求失败：{stderr}")
-                });
-                log_update(&format!(
-                    "下载 源① API HTTP {}：{stderr}",
-                    o.status.code().unwrap_or(0)
-                ));
+                    api_err = Some("GitHub API 响应中没有 exe 资产".to_string());
+                    log_update("下载 源① 资产表成功但无 exe 资产");
+                }
             }
             Err(e) => {
-                log_update(&format!("下载 源① API: 启动 curl 失败: {e}"));
-                api_err = Some(format!("启动 curl 失败: {e}"));
+                log_update(&format!("下载 源① 资产表/镜像 全部失败: {e}"));
+                api_err = Some(e);
             }
         }
     }
@@ -1295,7 +1260,7 @@ fn download_update(
     // 接着上。单个 fallback 失败再试下一个候选文件名。
     let mut parts: Vec<String> = Vec::new();
     for (url, name) in fallback {
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, src);
         log_update(&format!(
             "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}）",
             name,
@@ -1334,9 +1299,48 @@ fn download_update(
     Err(format!("所有下载源失败：{}", parts.join("；")))
 }
 
-/// 下载/检查更新网络模式：自动检测本机系统代理（可用则走代理，否则直连）；不经过 gh-proxy 等第三方镜像代理。
-// 保留常量形状：相关探查/下载链代码仍按“池(可空) + 直连/PS 兜底”统一构建。
-const GH_MIRRORS: &[&str] = &[];
+/// GitHub Release 检查/下载加速镜像（前缀拼接原始 github.com 或
+/// api.github.com 直链，如 {mirror}https://github.com/...）。默认内置常见镜像见 config，
+/// 可在设置里开关/增删；直连 GitHub 也可单独开关。
+/// 镜像池按顺序逐个尝试，坏源即时退场；全挂再走直连/PS 通道（若启用）。
+
+/// 更新源选择（来自设置；线程里用 owned 副本）。
+#[derive(Clone, Debug)]
+struct UpdateSources {
+    mirrors: Vec<String>,
+    use_mirrors: bool,
+    use_direct: bool,
+}
+
+impl UpdateSources {
+    fn from_settings(s: &config::Settings) -> Self {
+        let mut mirrors: Vec<String> = s
+            .update_mirrors
+            .iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .map(|m| if m.ends_with('/') { m } else { format!("{m}/") })
+            .collect();
+        if mirrors.is_empty() {
+            mirrors = config::default_update_mirrors();
+        }
+        let mut out = Self {
+            mirrors,
+            use_mirrors: s.update_mirrors_enabled,
+            use_direct: s.update_direct_enabled,
+        };
+        // ponytail: 全关会导致无源可用；兜底按默认行为（镜像+直连）避免卡死。
+        if !out.use_mirrors && !out.use_direct {
+            out.use_mirrors = true;
+            out.use_direct = true;
+        }
+        out
+    }
+
+    fn active_mirrors(&self) -> &[String] {
+        if self.use_mirrors { &self.mirrors } else { &[] }
+    }
+}
 
 /// 下载分片的指纹（FNV-1a 64 → 8 位十六进制）：分片文件名里必须带上它。
 ///
@@ -1398,7 +1402,7 @@ struct Chain {
     url: String,
     /// 走 PowerShell WinHTTP（独立网络栈 + 系统代理），否则 curl 直连。
     ps: bool,
-    /// 属 GH_MIRRORS 加速池：逐个尝试时可按 DL_POOL_BUDGET 提前跳过剩下的池内
+    /// 属镜像加速池：逐个尝试时可按 DL_POOL_BUDGET 提前跳过剩下的池内
     /// 链；直链与 PS 通道则一定试到底（它们是保底，不能被预算砍掉）。
     pool: bool,
 }
@@ -1408,9 +1412,11 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-/// 把一条资产直链铺成候选链：直连（+ Windows 下 PS WinHTTP）逐个尝试。
-fn candidate_chains(url: &str) -> Vec<Chain> {
-    let mut out: Vec<Chain> = GH_MIRRORS
+/// 把一条资产直链铺成候选链：镜像池（配置）→ PS WinHTTP → curl 直连。
+/// **顺序即优先级**，逐个尝试（见 download_chain）。
+fn candidate_chains(url: &str, src: &UpdateSources) -> Vec<Chain> {
+    let mut out: Vec<Chain> = src
+        .active_mirrors()
         .iter()
         .map(|m| Chain {
             url: format!("{m}{url}"),
@@ -1418,21 +1424,21 @@ fn candidate_chains(url: &str) -> Vec<Chain> {
             pool: true,
         })
         .collect();
-    // PS/WinHTTP 通道吃系统代理（Steam++/Clash 系统代理模式能救直连被墙；不设
-    // DefaultWebProxy=$null——远端曾禁代理导致下载不了）。
-    #[cfg(windows)]
-    out.push(Chain {
-        url: url.to_string(),
-        ps: true,
-        pool: false,
-    });
-    // curl 直连兜底：Windows 下 PS 失败（无 PowerShell 等）时仍有它；非 Windows
-    // 更是唯一通道。
-    out.push(Chain {
-        url: url.to_string(),
-        ps: false,
-        pool: false,
-    });
+    if src.use_direct {
+        // PS/WinHTTP 通道吃系统代理（Steam++/Clash 系统代理模式能救直连被墙）。
+        #[cfg(windows)]
+        out.push(Chain {
+            url: url.to_string(),
+            ps: true,
+            pool: false,
+        });
+        // curl 直连兜底。
+        out.push(Chain {
+            url: url.to_string(),
+            ps: false,
+            pool: false,
+        });
+    }
     out
 }
 
@@ -1450,7 +1456,7 @@ const DL_POOL_BUDGET: u64 = 20;
 ///
 /// 同一份产物的候选链（PS WinHTTP → curl 直连）**逐个尝试**，
 /// 一次只跑一条：请求与带宽都独占它，第一个下成功且过校验的即胜出。不是并发——
-/// 事故「所有下载源下载失败」正是并发扇出造成的（见 GH_MIRRORS 上方说明：
+/// 事故「所有下载源下载失败」正是并发扇出造成的（见镜像说明：
 /// 同时打 10 条请求撞 API 限流；带宽被平分后每条都跌破速度地板，一起被判死）。
 ///
 /// 每条链的护栏：
@@ -2004,29 +2010,31 @@ fn exe_asset_from_html(html: &str, repo: &str, tag: &str) -> Option<ExeAsset> {
 }
 
 /// 自更新的 exe 直链探查：与检查更新（tag）、工具下载（资产表）完全同一套
-/// 镜像源逻辑——GH_MIRRORS 前缀镜像 × 8 → 直连 → PS WinHTTP **逐个尝试**，
+/// 镜像源逻辑——镜像前缀 → 直连 → PS WinHTTP **逐个尝试**，
 /// 先成功者为准。返回 (胜出源名, `ExeAsset`)。
 ///
 /// 页面选取：优先 `releases/expanded_assets/{tag}`（真带下载链接的那份），
 /// 标签页只挂直连/PS（部分镜像会把 include-fragment 一起渲染出来，值得一试，
 /// 但没必要 ×8 镜像重复拉同一页）。
-fn fetch_self_exe_asset(tag: &str) -> Result<(String, ExeAsset), String> {
+fn fetch_self_exe_asset(tag: &str, src: &UpdateSources) -> Result<(String, ExeAsset), String> {
     let frag = format!("{SELF_REPO_PAGE}/releases/expanded_assets/{tag}");
     let page = format!("{SELF_REPO_PAGE}/releases/tag/{tag}");
     let mut sources: Vec<Probe> = Vec::new();
-    for m in GH_MIRRORS {
+    for m in src.active_mirrors() {
         sources.push(
             Probe::new(&format!("{m}/资产片段"), format!("{m}{frag}"), ProbeKind::Html, 3, 6)
                 .pool()
                 .ctx(SELF_REPO, tag),
         );
     }
-    sources.push(Probe::new("GitHub 资产片段", frag, ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
-    sources.push(Probe::new("GitHub 标签页", page.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
-    #[cfg(windows)]
-    sources.push(
-        Probe::new("PS 标签页", page, ProbeKind::Html, 8, 15).via_ps().ctx(SELF_REPO, tag),
-    );
+    if src.use_direct {
+        sources.push(Probe::new("GitHub 资产片段", frag, ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
+        sources.push(Probe::new("GitHub 标签页", page.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
+        #[cfg(windows)]
+        sources.push(
+            Probe::new("PS 标签页", page, ProbeKind::Html, 8, 15).via_ps().ctx(SELF_REPO, tag),
+        );
+    }
     probe_first(&format!("{tag} 自更新 exe 资产"), sources, |p, body| {
         exe_asset_from_html(body, &p.repo, &p.tag)
             .ok_or_else(|| "HTML 里没有 exe 直链".to_string())
@@ -2555,7 +2563,7 @@ fn asset_table_from_json(v: &serde_json::Value) -> Result<AssetTable, String> {
     Ok(out)
 }
 
-/// 探查某个 tag 的资产表。**与检查更新完全同一套镜像源逻辑**（GH_MIRRORS
+/// 探查某个 tag 的资产表。**与检查更新完全同一套镜像源逻辑**（配置镜像
 /// 前缀镜像 → GitHub 直连 → PS WinHTTP，逐个尝试先成功先得），两种正文形态：
 ///   1. `api.github.com/repos/{repo}/releases/tags/{tag}` → 资产表 + 字节数；
 ///   2. `github.com/{repo}/releases/expanded_assets/{tag}` → 资产列表片段
@@ -2565,23 +2573,25 @@ fn asset_table_from_json(v: &serde_json::Value) -> Result<AssetTable, String> {
 /// 先白等 15 秒、再白等 15 秒拿标签页 HTML（且那份 HTML 解析出来还是 404 的
 /// 假 URL），最后才落到直拼直链——检查更新明明能过镜像拿到 tag，一到下载就
 /// 变成「先卡半分钟再慢慢下」。
-fn fetch_release_assets(repo: &str, tag: &str) -> Result<(String, AssetTable), String> {
+fn fetch_release_assets(repo: &str, tag: &str, src: &UpdateSources) -> Result<(String, AssetTable), String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let frag_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
     let gh_api: fn(&serde_json::Value) -> Option<String> = |v| v["tag_name"].as_str().map(str::to_string);
     let mut sources: Vec<Probe> = Vec::new();
-    for m in GH_MIRRORS {
+    for m in src.active_mirrors() {
         sources.push(Probe::new(m, format!("{m}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool().ctx(repo, tag));
     }
-    for m in GH_MIRRORS {
+    for m in src.active_mirrors() {
         sources.push(Probe::new(m, format!("{m}{frag_url}"), ProbeKind::Html, 3, 6).pool().ctx(repo, tag));
     }
-    sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12).ctx(repo, tag));
-    sources.push(Probe::new("GitHub 资产片段", frag_url.clone(), ProbeKind::Html, 6, 12).ctx(repo, tag));
-    #[cfg(windows)]
-    {
-        sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps().ctx(repo, tag));
-        sources.push(Probe::new("PS 资产片段", frag_url, ProbeKind::Html, 8, 15).via_ps().ctx(repo, tag));
+    if src.use_direct {
+        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12).ctx(repo, tag));
+        sources.push(Probe::new("GitHub 资产片段", frag_url.clone(), ProbeKind::Html, 6, 12).ctx(repo, tag));
+        #[cfg(windows)]
+        {
+            sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps().ctx(repo, tag));
+            sources.push(Probe::new("PS 资产片段", frag_url, ProbeKind::Html, 8, 15).via_ps().ctx(repo, tag));
+        }
     }
     probe_first(&format!("{repo}@{tag} 资产表"), sources, parse_assets)
 }
@@ -2678,19 +2688,21 @@ fn parse_release_list(body: &str) -> Result<Vec<ReleaseEntry>, String> {
     Ok(out)
 }
 
-/// 拉取仓库的发布列表（新 → 旧）。同样走 GH_MIRRORS 镜像（逐个试）+ PS 通道，
+/// 拉取仓库的发布列表（新 → 旧）。同样走配置镜像（逐个试）+ PS 通道，
 /// 与 `fetch_release_assets` 同一套骨架。
-fn fetch_release_list(repo: &str) -> Result<Vec<ReleaseEntry>, String> {
+fn fetch_release_list(repo: &str, src: &UpdateSources) -> Result<Vec<ReleaseEntry>, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let mut sources: Vec<Probe> = Vec::new();
-    for m in GH_MIRRORS {
+    for m in src.active_mirrors() {
         sources.push(Probe::new(m, format!("{m}{api_url}"), ProbeKind::JsonList, 3, 6).pool().ctx(repo, ""));
     }
-    sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::JsonList, 6, 12).ctx(repo, ""));
-    #[cfg(windows)]
-    sources.push(Probe::new("PS API", api_url, ProbeKind::JsonList, 8, 15).via_ps().ctx(repo, ""));
-    #[cfg(not(windows))]
-    let _ = api_url;
+    if src.use_direct {
+        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::JsonList, 6, 12).ctx(repo, ""));
+        #[cfg(windows)]
+        sources.push(Probe::new("PS API", api_url, ProbeKind::JsonList, 8, 15).via_ps().ctx(repo, ""));
+        #[cfg(not(windows))]
+        let _ = api_url;
+    }
     probe_first(&format!("{repo} 发布列表"), sources, |_p, body| parse_release_list(body))
         .map(|(_, v)| v)
 }
@@ -2761,12 +2773,13 @@ fn download_tool_archive(
     dest_dir: &Path,
     progress_tx: &std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    src: &UpdateSources,
 ) -> Result<(PathBuf, u64, String), ToolErr> {
     let names = tool_asset_names(spec);
     // 资产表（镜像逐个试，与检查更新同一套源）。
     let mut tag = tag.to_string();
     let mut table: Option<AssetTable> = None;
-    match fetch_release_assets(spec.repo, &tag) {
+    match fetch_release_assets(spec.repo, &tag, src) {
         Ok((src, t)) => {
             log_update(&format!("工具下载 {} 资产表来自 {src}（{} 项）", spec.label, t.len()));
             table = Some(t);
@@ -2777,7 +2790,7 @@ fn download_tool_archive(
     // 重新锚定。发布列表本身就内联了每个 release 的 assets，换 tag 的同时把
     // 资产表一起接过来，省掉第二次探查。
     if table.as_ref().is_none_or(|t| pick_tool_assets(t, &names).is_empty()) {
-        match fetch_release_list(spec.repo) {
+        match fetch_release_list(spec.repo, &src) {
             Ok(releases) => match pick_release_tag_with_assets(&releases, &names) {
                 Some(fixed) if fixed != tag => {
                     log_update(&format!(
@@ -2818,7 +2831,7 @@ fn download_tool_archive(
         if cancel.load(Ordering::Relaxed) {
             return Err(ToolErr::net("下载已取消"));
         }
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, src);
         let asset_name = format!(".{}-update.zip", spec.id);
         log_update(&format!(
             "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}）",
@@ -2946,10 +2959,10 @@ fn sync_tree(stage: &Path, install_dir: &Path, skip_name: &str) -> usize {
 /// 检查阶段也跑这一层，是为了让**错误版本号根本没有机会显示到 UI 上**——
 /// 之前只有下载端自愈，用户看到的是「检测出 X，点下载却失败」，正是本次事故的
 /// 完整形状。代价是每次检查多一次镜像请求（命中即止）。
-fn anchor_tag_on_assets(spec: &ToolSpec, probed: String) -> String {
+fn anchor_tag_on_assets(spec: &ToolSpec, probed: String, src: &UpdateSources) -> String {
     let names = tool_asset_names(spec);
     // 判据一：这个 tag 的 release 里真的有我们要的 Windows 压缩包 → 认，不多发请求。
-    let suspect = match fetch_release_assets(spec.repo, &probed) {
+    let suspect = match fetch_release_assets(spec.repo, &probed, src) {
         Ok((src, table)) if !pick_tool_assets(&table, &names).is_empty() => {
             log_update(&format!(
                 "工具检查 {}: tag {probed} 带 Windows 压缩包（资产表来自 {src}）",
@@ -2976,7 +2989,7 @@ fn anchor_tag_on_assets(spec: &ToolSpec, probed: String) -> String {
         return probed;
     }
     // 判据二：发布列表（新 → 旧）里第一个真带产物的 tag。
-    match fetch_release_list(spec.repo) {
+    match fetch_release_list(spec.repo, src) {
         Ok(releases) => {
             if let Some(fixed) = pick_release_tag_with_assets(&releases, &names)
                 && fixed != probed
@@ -3063,7 +3076,7 @@ fn tab_wheel_target(tabs: &[Tab], current: usize, steps: i32) -> Option<usize> {
 /// version_newer 比较。找不到 exe（未安装）时**仍然给出下载入口**：
 /// 安装目录取「软件同级目录」（pi 走同名子目录），latest 留空由下载作业自己
 /// 解析最新 tag（这样即便检查时网络不通也还有安装按钮，不用等下次检查）。
-fn check_tool_update(idx: usize, dirs: Vec<PathBuf>, use_path: bool) -> ToolEvent {
+fn check_tool_update(idx: usize, dirs: Vec<PathBuf>, use_path: bool, src: &UpdateSources) -> ToolEvent {
     let spec = &TOOL_SPECS[idx];
     let Some(exe) = find_tool_exe(spec, &dirs, use_path) else {
         let install_dir = fresh_tool_dir(spec).unwrap_or_default();
@@ -3089,12 +3102,12 @@ fn check_tool_update(idx: usize, dirs: Vec<PathBuf>, use_path: bool) -> ToolEven
         "检查更新 {}: 本地 {local}（{exe:?}），安装目录 {install_dir:?}",
         spec.label
     ));
-    match fetch_latest_tag(spec.repo) {
+    match fetch_latest_tag(spec.repo, src) {
         Ok(tag) => {
             // 锚定：探查来的 tag 只是「某个源报上来的」，不确认它真带着我们要的
             // 产物就直接拿去比较版本，UI 上就会出现一个点下去必定 404 的版本号
             // （事故现场：报上来的是 npm 包版本 2.0.20，Release tag 却是 v1.18.33）。
-            let tag = anchor_tag_on_assets(spec, tag);
+            let tag = anchor_tag_on_assets(spec, tag, src);
             let latest = tag.trim_start_matches('v').to_string();
             // 本地版本读不出来时只报「已是最新」不如报「有更新」：点下载也就是
             // 装最新版，不会出事；反过来误报「有更新」不了才是真的漏升级。
@@ -3134,6 +3147,7 @@ fn run_tool_update(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<(usize, ToolEvent)>,
     redraw_tx: std::sync::mpsc::SyncSender<()>,
+    sources: UpdateSources,
 ) {
     let spec = &TOOL_SPECS[idx];
     let label = spec.label;
@@ -3175,7 +3189,7 @@ fn run_tool_update(
         // 0) 本机没装过（tag 为空）→ 现在查最新版本号；与下载同属网络环节，
         //    同样按 3 秒节奏重试、共用 MAX_TOOL_ATTEMPTS 的封顶。
         if tag.is_none() {
-            match fetch_latest_tag(spec.repo) {
+            match fetch_latest_tag(spec.repo, &sources) {
                 Ok(t) => {
                     sink(&format!("正在安装 {t}…"));
                     tag = Some(t);
@@ -3200,7 +3214,7 @@ fn run_tool_update(
             sink("复用上次已解压的文件，直接重试替换…");
             None
         } else {
-            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel) {
+            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel, &sources) {
                 Ok((zip, _total, used_tag)) => {
                     effective_tag = used_tag;
                     Some(zip)
@@ -3412,6 +3426,8 @@ pub struct ClientApp {
     pub settings_tool_dirs: Vec<String>,
     /// 新增工具目录的输入框。
     pub settings_new_tool_dir: String,
+    /// 设置页“更新源”新增镜像输入框。
+    pub settings_new_mirror: String,
     pub status: Option<String>,
     pub config_path: PathBuf,
     pub term_focused: bool,
@@ -4138,6 +4154,7 @@ impl ClientApp {
             settings_edit_buffer: String::new(),
             settings_tool_dirs,
             settings_new_tool_dir: String::new(),
+            settings_new_mirror: String::new(),
             status: None,
             config_path,
             term_focused: false,
@@ -4378,6 +4395,7 @@ fn strip_geom_for_frame(
         self.settings_new_command.clear();
         self.settings_tool_dirs = self.config.settings.tool_paths.clone();
         self.settings_new_tool_dir.clear();
+        self.settings_new_mirror.clear();
         // 判完成延迟输入框：每次打开都从当前配置回填，避免上次未失焦/未保存的残值。
         self.done_quiet_edit = format!("{:.2}", self.config.settings.done_quiet_ms as f64 / 1000.0);
         self.settings_open = true;
@@ -4433,8 +4451,9 @@ fn strip_geom_for_frame(
         }
         let tx = self.check_tx.clone();
         let redraw_tx = self.redraw_tx.clone();
+        let sources = UpdateSources::from_settings(&self.config.settings);
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_latest_release());
+            let _ = tx.send(fetch_latest_release(&sources));
             // try_send：通道满说明已有待处理重绘，本次唤醒请求可安全丢弃。
             let _ = redraw_tx.try_send(());
         });
@@ -4453,9 +4472,10 @@ fn strip_geom_for_frame(
             .collect();
         let dirs = self.tool_search_dirs();
         let use_path = self.config.settings.tool_search_path;
+        let sources = UpdateSources::from_settings(&self.config.settings);
         std::thread::spawn(move || {
             for idx in ids {
-                let ev = check_tool_update(idx, dirs.clone(), use_path);
+                let ev = check_tool_update(idx, dirs.clone(), use_path, &sources);
                 let _ = tx.send((idx, ev));
                 let _ = redraw_tx.try_send(());
             }
@@ -4547,8 +4567,9 @@ fn strip_geom_for_frame(
                 }
             });
         }
+        let sources = UpdateSources::from_settings(&self.config.settings);
         std::thread::spawn(move || {
-            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx);
+            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx, sources);
             let _ = tx.send((idx, ToolEvent::Finished));
         });
     }
@@ -4582,6 +4603,7 @@ fn strip_geom_for_frame(
         let cancel = self.cancel_download.clone();
         let redraw_tx = self.redraw_tx.clone();
         let status_tx = self.check_tx.clone();
+        let sources = UpdateSources::from_settings(&self.config.settings);
         // 在 UI 线程确定正式名并记住：安装兜底可能把运行映像 rename 成 .old，
         // 之后 current_exe() 返回的将不再是正式名，重启必须用这里记住的路径。
         let final_path = std::env::current_exe()
@@ -4611,7 +4633,7 @@ fn strip_geom_for_frame(
                     let _ = redraw_tx.try_send(());
                     return;
                 }
-                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel) {
+                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel, &sources) {
                     Ok(p) => p,
                     Err(e) => {
                         if attempt >= MAX_SELF_UPDATE_ATTEMPTS {
@@ -7140,6 +7162,65 @@ match self.config.settings.project_sort {
             }
         });
         ui.add_space(6.0);
+        self.update_sources_ui(ui);
+    }
+
+    /// 更新源：镜像/直连开关 + 可编辑镜像列表（默认自带常见镜像）。
+    fn update_sources_ui(&mut self, ui: &mut egui::Ui) {
+        let mut dirty = false;
+        ui.label(RichText::new("⬇ 更新源").strong());
+        ui.horizontal_wrapped(|ui| {
+            dirty |= ui.checkbox(&mut self.config.settings.update_mirrors_enabled, "使用镜像").changed();
+            dirty |= ui.checkbox(&mut self.config.settings.update_direct_enabled, "直连 GitHub").changed();
+            if ui.small_button("恢复默认镜像").clicked() {
+                self.config.settings.update_mirrors = config::default_update_mirrors();
+                self.config.settings.update_mirrors_enabled = true;
+                self.config.settings.update_direct_enabled = true;
+                dirty = true;
+            }
+        });
+        ui.label(RichText::new("镜像按顺序尝试；全关时自动按“镜像+直连”兜底。").weak().small());
+        let mut remove_at: Option<usize> = None;
+        for i in 0..self.config.settings.update_mirrors.len() {
+            let m = self.config.settings.update_mirrors[i].clone();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{}. {m}", i + 1)).small());
+                if ui.small_button("删除").clicked() { remove_at = Some(i); }
+            });
+        }
+        if let Some(i) = remove_at {
+            self.config.settings.update_mirrors.remove(i);
+            dirty = true;
+        }
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.settings_new_mirror)
+                    .desired_width(320.0)
+                    .hint_text("添加镜像前缀，如 https://gh-proxy.com/"),
+            );
+            let add = ui.button("添加镜像").clicked()
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if add {
+                let mut m = self.settings_new_mirror.trim().to_string();
+                if !m.is_empty() {
+                    if !m.ends_with('/') { m.push('/'); }
+                    if !self.config.settings.update_mirrors.contains(&m) {
+                        self.config.settings.update_mirrors.push(m);
+                        dirty = true;
+                    }
+                    self.settings_new_mirror.clear();
+                }
+            }
+        });
+        if dirty {
+            // ponytail: 全关无源可用会卡死；落盘前兜底成默认可用状态。
+            if !self.config.settings.update_mirrors_enabled && !self.config.settings.update_direct_enabled {
+                self.config.settings.update_mirrors_enabled = true;
+                self.config.settings.update_direct_enabled = true;
+            }
+            self.save_config("更新源设置已保存".to_string());
+        }
+        ui.add_space(4.0);
     }
 
     /// 深浅色轮转按钮：文案就是当前状态，点一下 深色 → 浅色 → 跟随系统 → 深色。
@@ -10774,6 +10855,7 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             settings_edit_buffer: String::new(),
             settings_tool_dirs: Vec::new(),
             settings_new_tool_dir: String::new(),
+            settings_new_mirror: String::new(),
             status: None,
             config_path: std::path::PathBuf::new(),
             term_focused: false,
@@ -10868,8 +10950,16 @@ mod update_tests {
         shard_fp, sync_tree, tag_probes, tar_bin, tool_asset_names, tool_exe_candidates,
         tool_fresh_dir_in,
         version_newer, win_arch, AssetTable, ClientApp, Probe, ProbeKind, ReleaseEntry, ToolErr,
-        GH_MIRRORS, TOOL_SPECS,
+        UpdateSources, TOOL_SPECS,
     };
+
+    fn test_sources() -> UpdateSources {
+        UpdateSources {
+            mirrors: config::default_update_mirrors(),
+            use_mirrors: true,
+            use_direct: true,
+        }
+    }
     use std::path::PathBuf;
 
     /// 临时探针：跑真实网络下的完整工具下载管线，定位「下载失败」到底断在哪一环。
@@ -10879,7 +10969,8 @@ mod update_tests {
         for spec in TOOL_SPECS.iter() {
         println!("\n##### 工具 = {} repo={} #####", spec.label, spec.repo);
 
-        let probes = tag_probes(spec.repo);
+        let src = test_sources();
+        let probes = tag_probes(spec.repo, &src);
         println!("tag 源数 = {}（池 {} 个）", probes.len(), probes.iter().filter(|p| p.pool).count());
 
         let tag = String::from(match spec.id {
@@ -10887,13 +10978,13 @@ mod update_tests {
             _ => "v1.18.34",
         });
         println!("\n--- 1) fetch_release_assets({}) ---", tag);
-        match fetch_release_assets(spec.repo, &tag) {
+        match fetch_release_assets(spec.repo, &tag, &src) {
             Ok((src, t)) => println!("  OK 来源={} 资产 {} 项", src, t.len()),
             Err(e) => println!("  ERR {}", e),
         }
 
         println!("\n--- 2) fetch_release_list（tag 自愈兼底）---");
-        match fetch_release_list(spec.repo) {
+        match fetch_release_list(spec.repo, &src) {
             Ok(rs) => {
                 println!("  OK {} 个 release", rs.len());
                 let names = tool_asset_names(spec);
@@ -10914,7 +11005,7 @@ mod update_tests {
             let (a, b) = rx.recv().unwrap_or((0, 0));
             println!("  进度回执收到: {} / {}", a, b);
         });
-        match download_tool_archive(spec, &tag, &dir, &tx, &cancel) {
+        match download_tool_archive(spec, &tag, &dir, &tx, &cancel, &src) {
             Ok((zip, size, url)) => {
                 println!("  OK 下载 {} 字节 tag={}", size, url);
                 // 4) 解压 + 找主 exe + 安装（后半段管线）
@@ -11018,9 +11109,11 @@ mod update_tests {
             assert!(!a.name.contains(bad), "name 字段含路径分隔符 {bad:?}：{}", a.name);
         }
         assert!(a.name.ends_with(".exe") && !a.name.contains("github.com"));
-        // 候选链必须仍是可请求的完整直链（不走代理前缀）。
-        let chained = candidate_chains(&a.url);
-        assert!(chained.iter().all(|c| c.url == a.url));
+        // 拼镜像前缀后必须仍是「镜像 + 直链」，而不是「镜像 + 文件名」。
+        let src = test_sources();
+        let chained = candidate_chains(&a.url, &src);
+        let mirrors = config::default_update_mirrors();
+        assert_eq!(chained[0].url, format!("{}{}", mirrors[0], a.url));
     }
 
     #[test]
@@ -11463,7 +11556,8 @@ mod update_tests {
     /// jsDelivr 又是抢跑极快的 CDN，排前面就总是它先赢，其余源没机会纠正。
     #[test]
     fn tag_probes_exclude_npm_version_sources() {
-        let urls: Vec<String> = tag_probes("anomalyco/opencode").into_iter().map(|p| p.url).collect();
+        let src = test_sources();
+        let urls: Vec<String> = tag_probes("anomalyco/opencode", &src).into_iter().map(|p| p.url).collect();
         assert!(
             !urls.iter().any(|u| u.contains("jsdelivr")),
             "tag 探查源里不能有 jsDelivr：npm 包版本 ≠ Release tag\n{urls:?}"
@@ -11478,17 +11572,18 @@ mod update_tests {
     /// 事故回归：下载/探查都不能再「一源一线程全部并发」——并发扇出会撞
     /// api.github.com 匿名限流、把带宽平分到每条都跌破速度地板，于是整轮
     /// 「所有下载源下载失败」。钉住两件事：
-    ///  1. 探查源表里 GH_MIRRORS 的那些条目标了 pool（预算可跳过），直连与
+    ///  1. 探查源表里镜像的那些条目标了 pool（预算可跳过），直连与
     ///     PS 通道一条都不能标（它们是保底，必须试到底）；
     ///  2. 候选链铺开仍是「镜像池在前、保底在后」的顺序。
     #[test]
     fn probe_and_download_sources_are_sequential_pool_then_backup() {
-        let probes = tag_probes("anomalyco/opencode");
+        let src = test_sources();
+        let probes = tag_probes("anomalyco/opencode", &src);
         let pool: Vec<&str> = probes.iter().filter(|p| p.pool).map(|p| p.desc.as_str()).collect();
         assert_eq!(
             pool.len(),
-            GH_MIRRORS.len(),
-            "tag 源表里的镜像条数应与 GH_MIRRORS 一一对应\n{pool:?}"
+            config::default_update_mirrors().len(),
+            "tag 源表里的镜像条数应与默认镜像一一对应\n{pool:?}"
         );
         assert!(
             probes.iter().any(|p| !p.pool && p.url.starts_with("https://api.github.com/")),
@@ -11499,7 +11594,7 @@ mod update_tests {
             probes.iter().any(|p| !p.pool && p.ps),
             "PS 通道必须是非池源（预算不能砍掉它）"
         );
-        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip");
+        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip", &src);
         let first_backup = chains.iter().position(|c| !c.pool).expect("必须有非池保底链");
         assert!(
             chains[..first_backup].iter().all(|c| c.pool),
@@ -11967,7 +12062,8 @@ mod live_install_tests {
         use super::{download_update, fetch_latest_tag, SELF_REPO};
         let dir = sandbox("e2e");
         println!("--- 1) fetch_latest_tag({SELF_REPO}) ---");
-        let tag = fetch_latest_tag(SELF_REPO).expect("取最新 tag 失败");
+        let src = test_sources();
+        let tag = fetch_latest_tag(SELF_REPO, &src).expect("取最新 tag 失败");
 
         println!("--- 2) download_update({tag}) ---");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -11981,7 +12077,7 @@ mod live_install_tests {
                 }
             }
         });
-        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel).expect("下载失败"));
+        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel, &src).expect("下载失败"));
         let _ = printer.join().unwrap();
 
         println!("  产物 = {} → {}", new_file.display(), fnv(&new_file));

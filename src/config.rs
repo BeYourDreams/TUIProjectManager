@@ -104,6 +104,23 @@ pub fn clamp_done_quiet_ms(v: u64) -> u64 {
     v.clamp(DONE_QUIET_MIN_MS, DONE_QUIET_MAX_MS)
 }
 
+/// 默认内置 GitHub 加速镜像（前缀拼接完整 GitHub URL）。
+pub fn default_update_mirrors() -> Vec<String> {
+    [
+        "https://gh-proxy.com/",
+        "https://ghfast.top/",
+        "https://gh-proxy.net/",
+        "https://ghps.cc/",
+        "https://ghproxy.net/",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn default_update_mirrors_enabled() -> bool { true }
+fn default_update_direct_enabled() -> bool { true }
+
 
 /// → 取路径末段文件名 → 去 `.exe` 后缀（不区分大小写）→ 折叠空白 → 小写。
 /// 于是 `nvim`、`NVIM`、`nvim.exe`、`D:\Tools\nvim.EXE`、`"nvim"` 视为同一条，
@@ -156,6 +173,16 @@ pub struct Settings {
 /// 上面都找不到时，是否再扫 PATH。默认 true。
     #[serde(default = "default_true")]
     pub tool_search_path: bool,
+
+    /// 更新/下载是否使用 GitHub 加速镜像（默认开）。
+    #[serde(default = "default_update_mirrors_enabled")]
+    pub update_mirrors_enabled: bool,
+    /// GitHub 加速镜像前缀列表（按顺序尝试）。空 = 无镜像。
+    #[serde(default = "default_update_mirrors")]
+    pub update_mirrors: Vec<String>,
+    /// 更新/下载是否直连 GitHub（默认开；镜像全挂时靠它兜底）。
+    #[serde(default = "default_update_direct_enabled")]
+    pub update_direct_enabled: bool,
     /// 首页项目排序方式（记住上次选择）。
     #[serde(default)]
     pub project_sort: ProjectSort,
@@ -214,6 +241,9 @@ impl Default for Settings {
             history_lines: default_history_lines(),
             tool_paths: Vec::new(),
             tool_search_path: true,
+            update_mirrors_enabled: true,
+            update_mirrors: default_update_mirrors(),
+            update_direct_enabled: true,
             project_sort: ProjectSort::default(),
             show_hidden: false,
             notify_toast: true,
