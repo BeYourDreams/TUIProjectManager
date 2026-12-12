@@ -965,28 +965,26 @@ fn probe_body(p: &Probe) -> Result<String, String> {
 fn tag_probes(repo: &str, src: &UpdateSources) -> Vec<Probe> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let html_url = format!("https://github.com/{repo}/releases/latest");
-
     let gh_api: fn(&serde_json::Value) -> Option<String> =
         |v| v["tag_name"].as_str().map(str::to_string);
-    let mut sources: Vec<Probe> = Vec::new();
-    for m in src.active_mirrors() {
-        sources.push(
-            Probe::new(m, format!("{m}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool(),
-        );
-    }
-    if src.use_direct {
-        sources.push(Probe::new("GitHub HTML", html_url.clone(), ProbeKind::HtmlTag, 6, 12));
-        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12));
-        // PS 通道（独立 WinHTTP 网络栈，吃系统代理）兜底。
-        #[cfg(windows)]
-        {
-            sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps());
-            sources.push(Probe::new("PS HTML", html_url, ProbeKind::HtmlTag, 8, 15).via_ps());
+    let mut out: Vec<Probe> = Vec::new();
+    for k in src.ordered_keys() {
+        if k == "direct" {
+            out.push(Probe::new("GitHub HTML", html_url.clone(), ProbeKind::HtmlTag, 6, 12));
+            out.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12));
+            // PS 通道（独立 WinHTTP 网络栈，吃系统代理）兜底。
+            #[cfg(windows)]
+            {
+                out.push(Probe::new("PS API", api_url.clone(), ProbeKind::Json(gh_api), 8, 15).via_ps());
+                out.push(Probe::new("PS HTML", html_url.clone(), ProbeKind::HtmlTag, 8, 15).via_ps());
+            }
+        } else {
+            out.push(Probe::new(&k, format!("{k}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool());
         }
-        #[cfg(not(windows))]
-        let _ = (api_url, html_url);
     }
-    sources
+    #[cfg(not(windows))]
+    let _ = (api_url, html_url);
+    out
 }
 
 /// tag 是否长得像 GitHub Release 的 tag：首字符是字母/数字，其余只允许
@@ -1045,6 +1043,33 @@ fn parse_tag_from_html(body: &str) -> Result<String, String> {
         "HTML 里没有合法的 /releases/tag/ 链接（正文 {} 字节）",
         body.len()
     ))
+}
+
+/// 测速：返回毫秒。测真实 releases/latest 路径（与实际更新链路一致）。
+fn measure_source_latency(key: &str) -> Result<u64, String> {
+    let target = "https://github.com/BeYourDreams/TUIProjectManager/releases/latest";
+    let url = if key == "direct" { target.to_string() } else { format!("{key}{target}") };
+    let t0 = Instant::now();
+    let mut cmd = std::process::Command::new(curl_bin());
+    // -o NUL: 只计连通+下载耗时，不落盘。
+    let nul = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    cmd.args([
+        "-q", "-s", "-f", "-L", "-o", nul,
+        "--connect-timeout", "4", "--max-time", "10", "--ssl-no-revoke",
+        "-H", "User-Agent: TUIProjectManager",
+    ]);
+    apply_net(&mut cmd);
+    cmd.arg(&url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().map_err(|e| format!("启动失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("HTTP {}", out.status.code().unwrap_or(0)));
+    }
+    Ok(t0.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
 /// 从探查正文里挖 tag（JSON 取 tag_name；HTML 走上面的多候选 + 合法性过滤）。
@@ -1310,35 +1335,54 @@ struct UpdateSources {
     mirrors: Vec<String>,
     use_mirrors: bool,
     use_direct: bool,
+    /// 完整排序键序列：镜像 URL 或 "direct"（决定探查/下载优先级）。
+    order: Vec<String>,
 }
 
 impl UpdateSources {
     fn from_settings(s: &config::Settings) -> Self {
-        let mut mirrors: Vec<String> = s
-            .update_mirrors
-            .iter()
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .map(|m| if m.ends_with('/') { m } else { format!("{m}/") })
-            .collect();
-        if mirrors.is_empty() {
+        let mut mirrors = config::ordered_mirrors(s);
+        if mirrors.is_empty() && s.update_mirrors_enabled {
             mirrors = config::default_update_mirrors();
         }
         let mut out = Self {
             mirrors,
             use_mirrors: s.update_mirrors_enabled,
             use_direct: s.update_direct_enabled,
+            order: s.update_order.clone(),
         };
         // ponytail: 全关会导致无源可用；兜底按默认行为（镜像+直连）避免卡死。
         if !out.use_mirrors && !out.use_direct {
             out.use_mirrors = true;
             out.use_direct = true;
+            out.mirrors = config::default_update_mirrors();
+            out.order.clear();
         }
         out
     }
 
     fn active_mirrors(&self) -> &[String] {
         if self.use_mirrors { &self.mirrors } else { &[] }
+    }
+
+    /// 按排序返回源键（"direct" 或镜像 URL），仅包含启用的源。
+    fn ordered_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mirror_set: std::collections::BTreeSet<&str> = self.active_mirrors().iter().map(|s| s.as_str()).collect();
+        for k in &self.order {
+            if k == "direct" {
+                if self.use_direct && seen.insert(k.clone()) { out.push(k.clone()); }
+            } else if mirror_set.contains(k.as_str()) && seen.insert(k.clone()) {
+                out.push(k.clone());
+            }
+        }
+        // 兜底：order 缺项时补齐（兼容旧配置/异常状态）。
+        for m in self.active_mirrors() {
+            if seen.insert(m.clone()) { out.push(m.clone()); }
+        }
+        if self.use_direct && seen.insert("direct".to_string()) { out.push("direct".to_string()); }
+        out
     }
 }
 
@@ -1412,32 +1456,20 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-/// 把一条资产直链铺成候选链：镜像池（配置）→ PS WinHTTP → curl 直连。
+/// 把一条资产直链铺成候选链，按 update_order 排序（镜像/直连可交错）。
 /// **顺序即优先级**，逐个尝试（见 download_chain）。
 fn candidate_chains(url: &str, src: &UpdateSources) -> Vec<Chain> {
-    let mut out: Vec<Chain> = src
-        .active_mirrors()
-        .iter()
-        .map(|m| Chain {
-            url: format!("{m}{url}"),
-            ps: false,
-            pool: true,
-        })
-        .collect();
-    if src.use_direct {
-        // PS/WinHTTP 通道吃系统代理（Steam++/Clash 系统代理模式能救直连被墙）。
-        #[cfg(windows)]
-        out.push(Chain {
-            url: url.to_string(),
-            ps: true,
-            pool: false,
-        });
-        // curl 直连兜底。
-        out.push(Chain {
-            url: url.to_string(),
-            ps: false,
-            pool: false,
-        });
+    let mut out: Vec<Chain> = Vec::new();
+    for k in src.ordered_keys() {
+        if k == "direct" {
+            // PS/WinHTTP 通道吃系统代理（Steam++/Clash 系统代理模式能救直连被墙）。
+            #[cfg(windows)]
+            out.push(Chain { url: url.to_string(), ps: true, pool: false });
+            // curl 直连兜底。
+            out.push(Chain { url: url.to_string(), ps: false, pool: false });
+        } else {
+            out.push(Chain { url: format!("{k}{url}"), ps: false, pool: true });
+        }
     }
     out
 }
@@ -2020,20 +2052,19 @@ fn fetch_self_exe_asset(tag: &str, src: &UpdateSources) -> Result<(String, ExeAs
     let frag = format!("{SELF_REPO_PAGE}/releases/expanded_assets/{tag}");
     let page = format!("{SELF_REPO_PAGE}/releases/tag/{tag}");
     let mut sources: Vec<Probe> = Vec::new();
-    for m in src.active_mirrors() {
-        sources.push(
-            Probe::new(&format!("{m}/资产片段"), format!("{m}{frag}"), ProbeKind::Html, 3, 6)
-                .pool()
-                .ctx(SELF_REPO, tag),
-        );
-    }
-    if src.use_direct {
-        sources.push(Probe::new("GitHub 资产片段", frag, ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
-        sources.push(Probe::new("GitHub 标签页", page.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
-        #[cfg(windows)]
-        sources.push(
-            Probe::new("PS 标签页", page, ProbeKind::Html, 8, 15).via_ps().ctx(SELF_REPO, tag),
-        );
+    for k in src.ordered_keys() {
+        if k == "direct" {
+            sources.push(Probe::new("GitHub 资产片段", frag.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
+            sources.push(Probe::new("GitHub 标签页", page.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
+            #[cfg(windows)]
+            sources.push(Probe::new("PS 标签页", page.clone(), ProbeKind::Html, 8, 15).via_ps().ctx(SELF_REPO, tag));
+        } else {
+            sources.push(
+                Probe::new(&format!("{k}/资产片段"), format!("{k}{frag}"), ProbeKind::Html, 3, 6)
+                    .pool()
+                    .ctx(SELF_REPO, tag),
+            );
+        }
     }
     probe_first(&format!("{tag} 自更新 exe 资产"), sources, |p, body| {
         exe_asset_from_html(body, &p.repo, &p.tag)
@@ -2578,21 +2609,23 @@ fn fetch_release_assets(repo: &str, tag: &str, src: &UpdateSources) -> Result<(S
     let frag_url = format!("https://github.com/{repo}/releases/expanded_assets/{tag}");
     let gh_api: fn(&serde_json::Value) -> Option<String> = |v| v["tag_name"].as_str().map(str::to_string);
     let mut sources: Vec<Probe> = Vec::new();
-    for m in src.active_mirrors() {
-        sources.push(Probe::new(m, format!("{m}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool().ctx(repo, tag));
-    }
-    for m in src.active_mirrors() {
-        sources.push(Probe::new(m, format!("{m}{frag_url}"), ProbeKind::Html, 3, 6).pool().ctx(repo, tag));
-    }
-    if src.use_direct {
-        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12).ctx(repo, tag));
-        sources.push(Probe::new("GitHub 资产片段", frag_url.clone(), ProbeKind::Html, 6, 12).ctx(repo, tag));
-        #[cfg(windows)]
-        {
-            sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps().ctx(repo, tag));
-            sources.push(Probe::new("PS 资产片段", frag_url, ProbeKind::Html, 8, 15).via_ps().ctx(repo, tag));
+    for k in src.ordered_keys() {
+        if k == "direct" {
+            sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12).ctx(repo, tag));
+            sources.push(Probe::new("GitHub 资产片段", frag_url.clone(), ProbeKind::Html, 6, 12).ctx(repo, tag));
+            #[cfg(windows)]
+            {
+                sources.push(Probe::new("PS API", api_url.clone(), ProbeKind::Json(gh_api), 8, 15).via_ps().ctx(repo, tag));
+                sources.push(Probe::new("PS 资产片段", frag_url.clone(), ProbeKind::Html, 8, 15).via_ps().ctx(repo, tag));
+            }
+        } else {
+            // API 与资产片段都试（同一镜像两种形态），保持原有覆盖面。
+            sources.push(Probe::new(&k, format!("{k}{api_url}"), ProbeKind::Json(gh_api), 3, 6).pool().ctx(repo, tag));
+            sources.push(Probe::new(&k, format!("{k}{frag_url}"), ProbeKind::Html, 3, 6).pool().ctx(repo, tag));
         }
     }
+    #[cfg(not(windows))]
+    let _ = (api_url, frag_url);
     probe_first(&format!("{repo}@{tag} 资产表"), sources, parse_assets)
 }
 
@@ -2693,16 +2726,17 @@ fn parse_release_list(body: &str) -> Result<Vec<ReleaseEntry>, String> {
 fn fetch_release_list(repo: &str, src: &UpdateSources) -> Result<Vec<ReleaseEntry>, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
     let mut sources: Vec<Probe> = Vec::new();
-    for m in src.active_mirrors() {
-        sources.push(Probe::new(m, format!("{m}{api_url}"), ProbeKind::JsonList, 3, 6).pool().ctx(repo, ""));
+    for k in src.ordered_keys() {
+        if k == "direct" {
+            sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::JsonList, 6, 12).ctx(repo, ""));
+            #[cfg(windows)]
+            sources.push(Probe::new("PS API", api_url.clone(), ProbeKind::JsonList, 8, 15).via_ps().ctx(repo, ""));
+        } else {
+            sources.push(Probe::new(&k, format!("{k}{api_url}"), ProbeKind::JsonList, 3, 6).pool().ctx(repo, ""));
+        }
     }
-    if src.use_direct {
-        sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::JsonList, 6, 12).ctx(repo, ""));
-        #[cfg(windows)]
-        sources.push(Probe::new("PS API", api_url, ProbeKind::JsonList, 8, 15).via_ps().ctx(repo, ""));
-        #[cfg(not(windows))]
-        let _ = api_url;
-    }
+    #[cfg(not(windows))]
+    let _ = api_url;
     probe_first(&format!("{repo} 发布列表"), sources, |_p, body| parse_release_list(body))
         .map(|(_, v)| v)
 }
@@ -3428,6 +3462,10 @@ pub struct ClientApp {
     pub settings_new_tool_dir: String,
     /// 设置页“更新源”新增镜像输入框。
     pub settings_new_mirror: String,
+    /// 镜像测速结果：key=镜像URL或"direct" -> 显示文本（ms/失败/测试中）。
+    update_speed: std::collections::HashMap<String, String>,
+    update_speed_rx: Option<Receiver<(String, Result<u64, String>)>>,
+    update_speed_testing: bool,
     pub status: Option<String>,
     pub config_path: PathBuf,
     pub term_focused: bool,
@@ -4155,6 +4193,9 @@ impl ClientApp {
             settings_tool_dirs,
             settings_new_tool_dir: String::new(),
             settings_new_mirror: String::new(),
+            update_speed: std::collections::HashMap::new(),
+            update_speed_rx: None,
+            update_speed_testing: false,
             status: None,
             config_path,
             term_focused: false,
@@ -7165,6 +7206,67 @@ match self.config.settings.project_sort {
         self.update_sources_ui(ui);
     }
 
+    /// 后台测速所有更新源（镜像+直连）；结果回主线程更新显示与排序。
+    fn start_update_speed_test(&mut self) {
+        if self.update_speed_testing { return; }
+        config::normalize_update_order(&mut self.config.settings);
+        let keys = self.config.settings.update_order.clone();
+        if keys.is_empty() { return; }
+        self.update_speed_testing = true;
+        for k in &keys { self.update_speed.insert(k.clone(), "测试中…".to_string()); }
+        self.status = Some("正在测速更新源…".to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_speed_rx = Some(rx);
+        let redraw = self.redraw_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for k in keys {
+                    let tx = tx.clone();
+                    let redraw = redraw.clone();
+                    let key = k.clone();
+                    scope.spawn(move || {
+                        let r = measure_source_latency(&key);
+                        let _ = tx.send((key, r));
+                        let _ = redraw.try_send(());
+                    });
+                }
+            });
+        });
+    }
+
+    fn poll_update_speed(&mut self) {
+        let mut results = Vec::new();
+        if let Some(rx) = &self.update_speed_rx {
+            while let Ok(item) = rx.try_recv() { results.push(item); }
+        } else {
+            return;
+        }
+        if results.is_empty() { return; }
+        for (key, res) in results {
+            let text = match res {
+                Ok(ms) => format!("{ms} ms"),
+                Err(_) => "失败".to_string(),
+            };
+            self.update_speed.insert(key, text);
+        }
+        // 测完一批就按速度重排（失败排后），并落盘。
+        let done = self.config.settings.update_order.iter().all(|k| {
+            matches!(self.update_speed.get(k).map(|s| s.as_str()), Some(v) if v != "测试中…")
+        });
+        if done {
+            self.update_speed_testing = false;
+            self.update_speed_rx = None;
+            let speed_of = |k: &String| -> u64 {
+                self.update_speed.get(k).and_then(|v| v.trim_end_matches(" ms").parse::<u64>().ok()).unwrap_or(u64::MAX)
+            };
+            let mut order = self.config.settings.update_order.clone();
+            order.sort_by_key(|k| speed_of(k));
+            self.config.settings.update_order = order;
+            config::normalize_update_order(&mut self.config.settings);
+            self.save_config("更新源测速完成，已按速度排序".to_string());
+        }
+    }
+
     /// 更新源：镜像/直连开关 + 可编辑镜像列表（默认自带常见镜像）。
     fn update_sources_ui(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
@@ -7172,26 +7274,58 @@ match self.config.settings.project_sort {
         ui.horizontal_wrapped(|ui| {
             dirty |= ui.checkbox(&mut self.config.settings.update_mirrors_enabled, "使用镜像").changed();
             dirty |= ui.checkbox(&mut self.config.settings.update_direct_enabled, "直连 GitHub").changed();
+            let test_btn = ui.add_enabled(!self.update_speed_testing, egui::Button::new(if self.update_speed_testing { "测速中…" } else { "⚡ 测速并排序" }));
+            if test_btn.on_hover_text("并发测试各源到 GitHub 的连通速度，自动把快的排前面（直连也参与）").clicked() {
+                self.start_update_speed_test();
+            }
             if ui.small_button("恢复默认镜像").clicked() {
                 self.config.settings.update_mirrors = config::default_update_mirrors();
                 self.config.settings.update_mirrors_enabled = true;
                 self.config.settings.update_direct_enabled = true;
+                self.config.settings.update_order.clear();
+                config::normalize_update_order(&mut self.config.settings);
+                self.update_speed.clear();
+                self.update_speed_rx = None;
+                self.update_speed_testing = false;
                 dirty = true;
             }
         });
-        ui.label(RichText::new("镜像按顺序尝试；全关时自动按“镜像+直连”兜底。").weak().small());
-        let mut remove_at: Option<usize> = None;
-        for i in 0..self.config.settings.update_mirrors.len() {
-            let m = self.config.settings.update_mirrors[i].clone();
+        ui.label(RichText::new("按顺序尝试；测速后自动把快源排前面。全关时自动按“镜像+直连”兜底。").weak().small());
+
+        config::normalize_update_order(&mut self.config.settings);
+        let mut remove_key: Option<String> = None;
+        let mut move_up: Option<usize> = None;
+        let mut move_down: Option<usize> = None;
+        let order = self.config.settings.update_order.clone();
+        for (i, key) in order.iter().enumerate() {
+            let is_direct = key == "direct";
+            let speed = self.update_speed.get(key).cloned().unwrap_or_default();
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}. {m}", i + 1)).small());
-                if ui.small_button("删除").clicked() { remove_at = Some(i); }
+                let label = if is_direct { "直连 GitHub (github.com)".to_string() } else { key.clone() };
+                ui.label(RichText::new(format!("{}. {label}", i + 1)).small());
+                if !speed.is_empty() {
+                    let color = if speed == "失败" { Color32::from_rgb(220, 100, 100) } else if speed == "测试中…" { Color32::GRAY } else { Color32::from_rgb(120, 200, 120) };
+                    ui.label(RichText::new(speed).small().color(color));
+                }
+                if ui.small_button("↑").on_hover_text("上移（优先）").clicked() && i > 0 { move_up = Some(i); }
+                if ui.small_button("↓").on_hover_text("下移").clicked() && i + 1 < order.len() { move_down = Some(i); }
+                if !is_direct && ui.small_button("删除").clicked() { remove_key = Some(key.clone()); }
             });
         }
-        if let Some(i) = remove_at {
-            self.config.settings.update_mirrors.remove(i);
+        if let Some(i) = move_up {
+            self.config.settings.update_order.swap(i, i - 1);
+            dirty = true;
+        } else if let Some(i) = move_down {
+            self.config.settings.update_order.swap(i, i + 1);
             dirty = true;
         }
+        if let Some(k) = remove_key {
+            self.config.settings.update_mirrors.retain(|m| m != &k);
+            self.config.settings.update_order.retain(|x| x != &k);
+            self.update_speed.remove(&k);
+            dirty = true;
+        }
+
         ui.horizontal(|ui| {
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.settings_new_mirror)
@@ -7205,7 +7339,10 @@ match self.config.settings.project_sort {
                 if !m.is_empty() {
                     if !m.ends_with('/') { m.push('/'); }
                     if !self.config.settings.update_mirrors.contains(&m) {
-                        self.config.settings.update_mirrors.push(m);
+                        self.config.settings.update_mirrors.push(m.clone());
+                        // 新镜像插到 direct 前面（优先尝试），保持已排好的顺序。
+                        let pos = self.config.settings.update_order.iter().position(|x| x == "direct").unwrap_or(self.config.settings.update_order.len());
+                        self.config.settings.update_order.insert(pos, m);
                         dirty = true;
                     }
                     self.settings_new_mirror.clear();
@@ -7218,6 +7355,7 @@ match self.config.settings.project_sort {
                 self.config.settings.update_mirrors_enabled = true;
                 self.config.settings.update_direct_enabled = true;
             }
+            config::normalize_update_order(&mut self.config.settings);
             self.save_config("更新源设置已保存".to_string());
         }
         ui.add_space(4.0);
@@ -9218,6 +9356,7 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
         self.bg_frame = self.bg_frame.wrapping_add(1);
 
         // 更新检查结果回到状态栏（下载进度不走这里：那只在设置页按钮后面刷）。
+        self.poll_update_speed();
         if let Ok((msg, latest)) = self.update_rx.try_recv() {
             self.dl_progress = None; // 任何一条终态/中间态消息都让上一条进度过期
             // 完成消息只在下载线程成功替换 exe 后发出：置标记，状态栏改显
@@ -10856,6 +10995,9 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             settings_tool_dirs: Vec::new(),
             settings_new_tool_dir: String::new(),
             settings_new_mirror: String::new(),
+            update_speed: std::collections::HashMap::new(),
+            update_speed_rx: None,
+            update_speed_testing: false,
             status: None,
             config_path: std::path::PathBuf::new(),
             term_focused: false,

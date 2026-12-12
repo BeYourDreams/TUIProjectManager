@@ -183,6 +183,9 @@ pub struct Settings {
     /// 更新/下载是否直连 GitHub（默认开；镜像全挂时靠它兜底）。
     #[serde(default = "default_update_direct_enabled")]
     pub update_direct_enabled: bool,
+    /// 更新源优先级顺序：元素为镜像 URL 或 "direct"。空=旧行为（镜像在前，直连在后）。
+    #[serde(default)]
+    pub update_order: Vec<String>,
     /// 首页项目排序方式（记住上次选择）。
     #[serde(default)]
     pub project_sort: ProjectSort,
@@ -244,6 +247,7 @@ impl Default for Settings {
             update_mirrors_enabled: true,
             update_mirrors: default_update_mirrors(),
             update_direct_enabled: true,
+            update_order: Vec::new(),
             project_sort: ProjectSort::default(),
             show_hidden: false,
             notify_toast: true,
@@ -354,7 +358,49 @@ pub fn load_from(dir: &std::path::Path) -> Config {
 /// 一个语义上不存在的数。
 fn sanitize_settings(s: &mut Settings) {
     s.done_quiet_ms = clamp_done_quiet_ms(s.done_quiet_ms);
+    normalize_update_order(s);
 }
+
+/// 归一更新源顺序：去重/补齐，保证镜像与 "direct" 都在列表里（用于测速排序）。
+pub fn normalize_update_order(s: &mut Settings) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+    let mirrors: Vec<String> = s
+        .update_mirrors
+        .iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .map(|m| if m.ends_with('/') { m } else { format!("{m}/") })
+        .collect();
+    for k in s.update_order.drain(..) {
+        let k = k.trim().to_string();
+        if k.is_empty() { continue; }
+        let k = if k == "direct" { k } else if k.ends_with('/') { k } else { format!("{k}/") };
+        let valid = k == "direct" || mirrors.contains(&k);
+        if valid && seen.insert(k.clone()) { out.push(k); }
+    }
+    for m in &mirrors {
+        if seen.insert(m.clone()) { out.push(m.clone()); }
+    }
+    if seen.insert("direct".to_string()) { out.push("direct".to_string()); }
+    s.update_mirrors = mirrors;
+    s.update_order = out;
+}
+
+/// 按 update_order 返回启用的镜像列表（尊重排序）。
+pub fn ordered_mirrors(s: &Settings) -> Vec<String> {
+    if !s.update_mirrors_enabled { return Vec::new(); }
+    let set: std::collections::BTreeSet<&str> = s.update_mirrors.iter().map(|x| x.as_str()).collect();
+    let mut out = Vec::new();
+    for k in &s.update_order {
+        if k != "direct" && set.contains(k.as_str()) { out.push(k.clone()); }
+    }
+    for m in &s.update_mirrors {
+        if !out.iter().any(|x| x == m) { out.push(m.clone()); }
+    }
+    out
+}
+
 
 /// 启动命令列表去重（按 tui_command_key 等价判重，保留首次出现的写法）：
 /// 配置被手改过 / 旧版本迁移都可能留下 `nvim` + `nvim.exe` 这类重复项，
