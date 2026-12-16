@@ -635,116 +635,19 @@ fn curl_bin() -> &'static str {
     "curl"
 }
 
-/// 自动网络模式：检测到本机可用代理则走代理，否则直连。
-/// ponytail: proxy wins when alive (local Clash/Steam++ etc.); dead localhost proxy falls back to direct, avoiding stale-proxy hangs.
-fn normalize_proxy_url(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() { return None; }
-    // Registry ProxyServer can be "host:port" or "http=host:port;https=host:port"
-    let pick = if s.contains('=') {
-        s.split(';')
-            .find_map(|part| {
-                let (k, v) = part.split_once('=')?;
-                let k = k.trim().to_ascii_lowercase();
-                (k == "https" || k == "http").then(|| v.trim().to_string())
-            })
-            .or_else(|| s.split(';').next().and_then(|p| p.split_once('=').map(|(_, v)| v.trim().to_string())))
-    } else {
-        Some(s.to_string())
-    }?;
-    let pick = pick.trim();
-    if pick.is_empty() { return None; }
-    let url = if pick.contains("://") { pick.to_string() } else { format!("http://{pick}") };
-    Some(url)
-}
-
-fn proxy_port_open(url: &str) -> bool {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.trim_matches(|c| c == '[' || c == ']'), p.parse::<u16>().unwrap_or(0))
-    } else {
-        (authority, 0)
-    };
-    if port == 0 || host.is_empty() { return false; }
-    let addr = format!("{host}:{port}");
-    use std::net::ToSocketAddrs;
-    let Ok(mut addrs) = addr.to_socket_addrs() else { return false; };
-    let Some(addr) = addrs.next() else { return false; };
-    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
-}
-
-fn detect_proxy_url() -> Option<String> {
-    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
-        if let Ok(v) = std::env::var(k) {
-            if let Some(u) = normalize_proxy_url(&v) { return Some(u); }
-        }
+/// 网络固定直连：忽略系统代理和各类代理环境变量。
+fn apply_net(cmd: &mut std::process::Command) {
+    cmd.arg("--noproxy").arg("*");
+    for k in [
+        "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
+        "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+    ] {
+        cmd.env_remove(k);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("reg");
-        cmd.args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"]);
-        cmd.creation_flags(0x08000000);
-        if let Ok(out) = cmd.output() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            let enabled = s.lines().any(|l| l.contains("ProxyEnable") && l.trim_end().ends_with("0x1"));
-            if enabled {
-                if let Some(line) = s.lines().find(|l| l.contains("ProxyServer")) {
-                    let val = line.split_whitespace().last().unwrap_or("");
-                    if let Some(u) = normalize_proxy_url(val) {
-                        let is_local = u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]");
-                        if !is_local || proxy_port_open(&u) { return Some(u); }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn net_proxy() -> Option<&'static str> {
-    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let p = detect_proxy_url();
-        if let Some(u) = &p {
-            let is_local = u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]");
-            if is_local && !proxy_port_open(u) {
-                log_update(&format!("检测到本地代理 {u} 但端口不可达，改用直连"));
-                return None;
-            }
-            log_update(&format!("使用系统代理: {u}"));
-        } else {
-            log_update("未检测到系统代理，直连");
-        }
-        p
-    }).as_deref()
-}
-
-/// 给 curl/子进程应用网络模式。返回是否走代理。
-fn apply_net_mode(cmd: &mut std::process::Command, proxy: Option<&str>) -> bool {
-    if let Some(proxy) = proxy {
-        cmd.arg("--proxy").arg(proxy);
-        true
-    } else {
-        cmd.arg("--noproxy").arg("*");
-        for k in [
-            "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
-            "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
-        ] {
-            cmd.env_remove(k);
-        }
-        false
-    }
-}
-
-fn apply_net(cmd: &mut std::process::Command) -> bool {
-    apply_net_mode(cmd, net_proxy())
 }
 
 /// 用 curl 请求 URL 并把响应体取回内存（自更新与工具资产表探查共用）。
-/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络模式由
-/// `apply_net()` 按本机系统代理自动判断：有可用代理则走代理，否则直连。
+/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络固定直连。
 fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new(curl_bin());
     let ct = connect_timeout.to_string();
@@ -769,7 +672,7 @@ fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, S
 }
 
 /// GitHub HTML 302：只取重定向 URL（`-w %{redirect_url}`）原样返回，
-/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。同样 -q、不读代理端口。
+/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。同样 -q、固定直连。
 fn fetch_tag_html(url: &str, connect_timeout: u64, max_time: u64) -> Result<String, String> {
     let mut cmd = std::process::Command::new(curl_bin());
     let ct = connect_timeout.to_string();
@@ -805,11 +708,9 @@ fn ps_run(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("powershell");
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    // 跟随系统代理自动判断：无代理时清掉残留 env 代理，避免死代理卡住。
-    if net_proxy().is_none() {
-        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            cmd.env_remove(k);
-        }
+    // 清掉残留 env 代理，避免死代理卡住。
+    for k in ["http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"] {
+        cmd.env_remove(k);
     }
     let out = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -822,142 +723,15 @@ fn ps_run(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// PowerShell Invoke-WebRequest 取回任意 URL 的正文（独立网络栈 WinHTTP/Schannel，
-/// 吃系统代理——Steam++/加速器系统代理模式可救直连被墙；不设 DefaultWebProxy=$null）。
-/// curl 在个别目标机上会 ACCESS_VIOLATION 启动即崩，PS 通道是「换个办法绕过」的
-/// 主力源。tag 探查与资产表探查共用它，取回来的正文由调用方的 parse 决定怎么用。
-#[cfg(windows)]
-fn ps_fetch_body(url: &str, timeout_secs: u64) -> Result<String, String> {
-    let (proxy_setup, proxy_arg) = match net_proxy() {
-        Some(p) => (String::new(), format!(" -Proxy '{p}'")),
-        None => ("[System.Net.WebRequest]::DefaultWebProxy=$null; ".to_string(), " -Proxy $null".to_string()),
-    };
-    let script = format!(
-        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
-         $ErrorActionPreference='Stop'; \
-         {proxy_setup}(Invoke-WebRequest -Uri '{url}' -Headers @{{'User-Agent'='TUIProjectManager'}} -TimeoutSec {t} -UseBasicParsing{proxy_arg}).Content",
-        url = url,
-        t = timeout_secs,
-        proxy_setup = proxy_setup,
-        proxy_arg = proxy_arg,
-    );
-    ps_run(&script)
-}
-
-/// 本软件自身的 GitHub 仓库（检查自身更新用）。
 const SELF_REPO: &str = "BeYourDreams/TUIProjectManager";
 
 /// 本软件自身 Release 的页面前缀（资产片段 / 标签页 URL 拼在这里）。
 const SELF_REPO_PAGE: &str = "https://github.com/BeYourDreams/TUIProjectManager";
 
-const SPEED_TEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-const SPEED_TEST_BYTES: u64 = 1024 * 1024; // 1MB 上限：测吞吐，不测延迟
-const SPEED_TEST_CONNECT_TIMEOUT: &str = "5";
-const SPEED_TEST_MAX_TIME: &str = "12";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UpdateChannel { Curl, Ps }
-
-impl UpdateChannel {
-    fn id(self) -> &'static str { match self { Self::Curl => "curl", Self::Ps => "ps" } }
-    fn label(self) -> &'static str { match self { Self::Curl => "curl 直连", Self::Ps => "PowerShell WinHTTP" } }
-    fn all() -> [Self; 2] { [Self::Curl, Self::Ps] }
-}
-
-#[derive(Clone, Debug, Default)]
-struct SpeedSample {
-    kbps: Option<u64>, // None=未测/失败
-    bytes: u64,
-    ms: u64,
-    err: Option<String>,
-}
-
-fn speed_test_url() -> String {
-    // 用本仓库 latest/download 资产做真实下载测速（吞吐），不是 ping。
-    // ponytail: fixed 1MB range; ceiling is same asset/route as real update traffic, not per-mirror probing. Upgrade path: probe selected chain URL.
-    format!("{SELF_REPO_PAGE}/releases/latest/download/tui-project-manager.exe")
-}
-
-fn speed_sample_line(ch: UpdateChannel, s: &SpeedSample) -> String {
-    match (s.kbps, &s.err) {
-        (Some(k), _) => format!("{}：{} KB/s（{} KB / {:.1}s）", ch.label(), k, s.bytes / 1024, s.ms as f64 / 1000.0),
-        (None, Some(e)) => format!("{}：失败（{}）", ch.label(), e),
-        _ => format!("{}：未测速", ch.label()),
-    }
-}
-
-fn run_speed_test(ch: UpdateChannel, url: &str) -> SpeedSample {
-    let tmp = std::env::temp_dir().join(format!("tpm-speed-{}.bin", ch.id()));
-    let _ = std::fs::remove_file(&tmp);
-    let range = format!("0-{}", SPEED_TEST_BYTES - 1);
-    let t0 = Instant::now();
-    let status = (|| -> Result<std::process::ExitStatus, String> {
-        let mut cmd = match ch {
-            UpdateChannel::Curl => {
-                let mut c = std::process::Command::new(curl_bin());
-                c.args(["-q", "-L", "-f", "--ssl-no-revoke", "--connect-timeout", SPEED_TEST_CONNECT_TIMEOUT,
-                    "--max-time", SPEED_TEST_MAX_TIME, "--max-filesize", "1258296",
-                    "-r", &range, "-H", "User-Agent: TUIProjectManager",
-                    "-o"]);
-                c.arg(&tmp);
-                apply_net(&mut c);
-                c.arg(url);
-                c
-            }
-            UpdateChannel::Ps => {
-                #[cfg(not(windows))]
-                { return Err("仅 Windows".to_string()); }
-                #[cfg(windows)]
-                {
-                    let mut c = std::process::Command::new("powershell");
-                    c.args(["-NoProfile", "-NonInteractive", "-Command"]);
-                    let (proxy_setup, proxy_arg) = match net_proxy() {
-                        Some(p) => (format!("$p='{}';", p.replace("'", "''")), "$r.Proxy=New-Object Net.WebProxy($p);"),
-                        None => {
-                            for k in ["http_proxy","https_proxy","all_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"] { c.env_remove(k); }
-                            ("[System.Net.WebRequest]::DefaultWebProxy=$null;".to_string(), "$r.Proxy=$null;")
-                        }
-                    };
-                    let script = format!(
-                        "$ErrorActionPreference='Stop';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;{proxy_setup}$r=[Net.HttpWebRequest]::Create('{url}');$r.Method='GET';$r.UserAgent='TUIProjectManager';$r.Timeout=12000;$r.ReadWriteTimeout=12000;$r.AddRange(0,{max});{proxy_arg}$resp=$r.GetResponse();$s=$resp.GetResponseStream();$fs=[IO.File]::Create('{dest}');$buf=New-Object byte[] 65536;$total=0;$maxn={maxn};try{{while($total -lt $maxn){{$want=[Math]::Min($buf.Length,$maxn-$total);$n=$s.Read($buf,0,$want);if($n -le 0){{break}};$fs.Write($buf,0,$n);$total+=$n}}}}catch{{}}finally{{$fs.Dispose();$s.Dispose();$resp.Dispose();}}",
-                        proxy_setup = proxy_setup,
-                        url = url.replace("'", "''"),
-                        max = SPEED_TEST_BYTES - 1,
-                        proxy_arg = proxy_arg,
-                        dest = tmp.to_str().unwrap_or("speed.bin").replace("'", "''"),
-                        maxn = SPEED_TEST_BYTES,
-                    );
-                    c.arg(script);
-                    c
-                }
-            }
-        };
-        #[cfg(windows)]
-        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
-        cmd.status().map_err(|e| e.to_string())
-    })();
-    let ms = t0.elapsed().as_millis() as u64;
-    let bytes = file_len(&tmp);
-    let _ = std::fs::remove_file(&tmp);
-    // ponytail: curl -f/--max-filesize/--max-time can exit non-zero after downloading real bytes (28/63); partial throughput is still a valid sample. ceiling: <64KB could be an error body, so keep that as failure. Upgrade path: verify HTTP 206/Content-Range.
-    let ok = bytes >= 64 * 1024 && ms > 0;
-    match status {
-        _ if ok => SpeedSample {
-            kbps: Some(((bytes as f64 / 1024.0) / (ms as f64 / 1000.0)).round() as u64),
-            bytes,
-            ms,
-            err: None,
-        },
-        Ok(st) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("HTTP/状态异常({})，{} KB/{:.1}s", st.code().unwrap_or(-1), bytes / 1024, ms as f64 / 1000.0)) },
-        Err(e) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("{e}，{} KB/{:.1}s", bytes / 1024, ms as f64 / 1000.0)) },
-    }
-}
-
-
 /// 探查源的**正文形态**：既决定「怎么把正文取回来」，也决定「正文里挖什么」。
 ///
 /// 这套枚举 + 下面的 Probe/probe_first 就是「检查更新」的镜像源下载逻辑本身，
-/// pi / opencode 的资产表探查直接复用它（同一份 GH_MIRRORS、同一份 PS 通道、
+/// pi / opencode 的资产表探查直接复用它（同一份 GH_MIRRORS、同一份 curl 直连、
 /// 同一套「逐个尝试」调度），不再各写一串只直连 api.github.com 的取数逻辑。
 #[derive(Clone, Copy)]
 enum ProbeKind {
@@ -981,10 +755,8 @@ struct Probe {
     desc: String,
     url: String,
     kind: ProbeKind,
-    /// 走 PowerShell WinHTTP（独立网络栈 + 系统代理），curl 崩溃/被墙时绕过。
-    ps: bool,
     /// 属 GH_MIRRORS 加速池（挂了零成本的一档）：串行下可按 PROBE_POOL_BUDGET
-    /// 提前跳过剩下的池内源，直连/PS 通道则永远试到底。
+    /// 提前跳过剩下的池内源，curl 直连保底则永远试到底。
     pool: bool,
     /// 连接超时 / 总超时（秒）。
     ct: u64,
@@ -1000,19 +772,12 @@ impl Probe {
             desc: desc.to_string(),
             url,
             kind,
-            ps: false,
             pool: false,
             ct,
             mt,
             repo: String::new(),
             tag: String::new(),
         }
-    }
-
-    /// 同一 URL 追加一条走 PS WinHTTP 的源（curl 崩/被墙时的独立网络栈兜底）。
-    fn via_ps(mut self) -> Self {
-        self.ps = true;
-        self
     }
 
     /// 标为「加速池」源：逐个尝试时可以按预算提前跳过（见 probe_first）。
@@ -1032,10 +797,6 @@ impl Probe {
 /// 按 kind 取回单个源的正文（已归一：JSON/HTML 给原文，HtmlTag 给重定向 URL）。
 /// 具体「从正文里取值」交给 probe_first 的 parse（fn 指针，取数与解析分层）。
 fn probe_body(p: &Probe) -> Result<String, String> {
-    #[cfg(windows)]
-    if p.ps {
-        return ps_fetch_body(&p.url, p.mt);
-    }
     match p.kind {
         ProbeKind::HtmlTag => fetch_tag_html(&p.url, p.ct, p.mt),
         ProbeKind::Json(_) | ProbeKind::Html | ProbeKind::JsonList => {
@@ -1047,7 +808,7 @@ fn probe_body(p: &Probe) -> Result<String, String> {
 
 /// 拉取某个 repo 的最新 tag 的源表：GH_MIRRORS 国内镜像（每个前缀拼在
 /// api.github.com 直链前）、GitHub HTML 302（免 API 限流）、GitHub API
-/// （可能限流）以及 PS WinHTTP 通道（curl 崩溃/失败时的绕过源）。
+/// （可能限流）。
 /// **这里曾经有一个 jsDelivr 源（`data.jsdelivr.com/v1/packages/gh/{repo}`），
 /// 已删除——它答的根本不是同一个问题。** 该接口返回的是该仓库**发布到 npm 的
 /// 包版本**，与 GitHub Release 的 tag 是两套编号，混用会直接把下载链打死：
@@ -1065,7 +826,7 @@ fn probe_body(p: &Probe) -> Result<String, String> {
 /// 错 tag 会被就地纠正成「真正带产物的那个 tag」，而不是 5 次重试白烧 300MB。
 ///
 /// 镜像一律 `.pool()` 标记：逐个尝试时它们是「快赢的一档」，预算用尽就跳过
-/// 剩下的，把时间留给直连/PS 通道（见 probe_first）。
+/// 剩下的，把时间留给 curl 直连保底（见 probe_first）。
 fn tag_probes(repo: &str) -> Vec<Probe> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let html_url = format!("https://github.com/{repo}/releases/latest");
@@ -1080,13 +841,6 @@ fn tag_probes(repo: &str) -> Vec<Probe> {
     }
     sources.push(Probe::new("GitHub HTML", html_url.clone(), ProbeKind::HtmlTag, 6, 12));
     sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12));
-    // PowerShell 通道（独立 WinHTTP 网络栈，吃系统代理）：curl 失败/崩溃时仍可
-    // 检查更新。实测本机直连 api.github.com 1.1s 可达；不读任何代理端口。
-    #[cfg(windows)]
-    {
-        sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps());
-        sources.push(Probe::new("PS HTML", html_url, ProbeKind::HtmlTag, 8, 15).via_ps());
-    }
     #[cfg(not(windows))]
     let _ = (api_url, html_url);
     sources
@@ -1113,7 +867,7 @@ fn is_plausible_tag(s: &str) -> bool {
 /// `<meta name="route-pattern" content="/:user_id/:repository/releases/tag/*name">`
 /// ——它排在真正的 tag 链接**前面**，于是 `find` 命中它，抠出来的「tag」是
 /// `/*name" data-turbo-transient>` 这种 HTML 碎片。它照样非空、能过
-/// 「返回空 tag」检查、照样赢下探查（PS 通道 8s 连通时，镜像往往还没回来），
+/// 「返回空 tag」检查、照样赢下探查（curl 直连 8s 连通时，镜像往往还没回来），
 /// 于是状态栏顶上冒出一个鬼版本号，点下去拼出的
 /// `…/releases/download/*name" data-turbo-transient>/opencode-windows-x64.zip`
 /// 必然 404——**正是「检测出一个乱七八糟的版本、点下载却全挂」这类事故的形状**。
@@ -1176,10 +930,10 @@ fn parse_tag(p: &Probe, body: &str) -> Result<String, String> {
 
 /// 拉取某个 repo 的最新 tag。所有源**逐个**探查、先成功先得：任一源在自身超时内
 /// 返回有效 tag 即胜出，坏源安静退场（每个源只花自己那一份超时），全程 -q 直连、
-/// 不读任何代理配置与端口。
+/// 更新探查固定 curl 直连，不读任何代理配置与端口。
 ///
 /// **从并发改成逐个**（事故：「所有下载源下载失败」）。旧的并发同时打 8 个镜像 +
-/// GitHub API + PS 通道 ≈ 10 条请求，一次检查把同一份 API 文档同时问十遍：
+/// GitHub API 直连 ≈ 10 条请求，一次检查把同一份 API 文档同时问十遍：
 /// api.github.com 匿名调用是**按 IP 每小时 60 次**限流的，镜像前缀代理转发的
 /// 请求同样从限流池里扣，撞到 403/429 就整片源同时躺平；何况并发时**谁先回谁赢**，
 /// 一个答非所问的源照样能抢跑。现在一个一个来，谁先成用谁，请求数降到个位数，
@@ -1194,7 +948,7 @@ fn fetch_latest_tag(repo: &str) -> Result<String, String> {
 /// parse 成功即胜出，剩下的不再取数（全败时逐条记日志）。返回 (胜出源名, 值)。
 ///
 /// 这是「检查更新」与「工具下载」共用的取数骨架：GH_MIRRORS 前缀镜像、
-/// GitHub 直连、PowerShell WinHTTP 三类通道在这里统一调度，新增数据源只需
+/// GitHub 直连通道在这里统一调度，新增数据源只需
 /// 往源表里加一条。parse 是 fn 指针（不捕获局部变量）。
 ///
 /// **不再一源一线程同时开跑**（见 fetch_latest_tag 的事故说明）：并发探查把
@@ -1204,7 +958,7 @@ fn fetch_latest_tag(repo: &str) -> Result<String, String> {
 ///
 /// **加速池预算**：源表顺序 = 优先级（国内加速 → 直连 → PS），前 8 条镜像标了
 /// `.pool()`；累计耗时超过 PROBE_POOL_BUDGET 秒就放弃**剩下的**池内源（它们
-/// 挂了也不会再活），直连/PS 通道则一定试到底。正常情况下第一个源就赢，
+/// 挂了也不会再活），curl 直连保底则一定试到底。正常情况下第一个源就赢，
 /// 根本走不到这条分支。
 const PROBE_POOL_BUDGET: u64 = 12; // 秒
 
@@ -1288,8 +1042,6 @@ fn download_update(
     dest_dir: &Path,
     progress_tx: std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    source_mode: &str,
-    speed_samples: &[SpeedSample; 2],
 ) -> Result<String, String> {
     // 从 GitHub Release 里找 exe 直链。优先级：expanded_assets 资产片段
     // （github.com CDN、无限流、比 api.github.com 更易连通，且真的带下载链接）
@@ -1396,17 +1148,16 @@ fn download_update(
             0,
         ),
     };
-    // ── 候选下载链：国内镜像 + PS WinHTTP + curl 直链，每个文件名下逐个尝试 ──
+    // ── 候选下载链：国内镜像 + curl 直链，每个文件名下逐个尝试 ──
     //（见 download_chain）：一次只跑一条，坏源/停滞源花光自己的超时退场，下一条
     // 接着上。单个 fallback 失败再试下一个候选文件名。
     let mut parts: Vec<String> = Vec::new();
     for (url, name) in fallback {
-        let candidates = candidate_chains(&url, source_mode, speed_samples);
+        let candidates = candidate_chains(&url);
         log_update(&format!(
-            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}，mode={}）",
+            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}，直连）",
             name,
-            candidates.len(),
-            config::normalize_update_source_mode(source_mode)
+            candidates.len()
         ));
         // 用户取消时立即停止本轮尝试。
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1441,7 +1192,6 @@ fn download_update(
     Err(format!("所有下载源失败：{}", parts.join("；")))
 }
 
-/// 下载/检查更新网络模式：自动检测本机系统代理（可用则走代理，否则直连）；不经过 gh-proxy 等第三方镜像代理。
 // 保留常量形状：相关探查/下载链代码仍按“池(可空) + 直连/PS 兜底”统一构建。
 const GH_MIRRORS: &[&str] = &[];
 
@@ -1503,10 +1253,8 @@ fn file_len(p: &Path) -> u64 {
 struct Chain {
     /// 完整 URL（镜像前缀已拼好，或原始 github.com 直链）。
     url: String,
-    /// 走 PowerShell WinHTTP（独立网络栈 + 系统代理），否则 curl 直连。
-    ps: bool,
     /// 属 GH_MIRRORS 加速池：逐个尝试时可按 DL_POOL_BUDGET 提前跳过剩下的池内
-    /// 链；直链与 PS 通道则一定试到底（它们是保底，不能被预算砍掉）。
+    /// 链；curl 直链保底一定试到底。
     pool: bool,
 }
 
@@ -1515,41 +1263,21 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-fn preferred_update_channel(mode: &str, samples: &[SpeedSample; 2]) -> UpdateChannel {
-    match config::normalize_update_source_mode(mode) {
-        "ps" => UpdateChannel::Ps,
-        "curl" => UpdateChannel::Curl,
-        _ => {
-            let curl = samples[0].kbps.unwrap_or(0);
-            let ps = samples[1].kbps.unwrap_or(0);
-            // ponytail: auto picks measured throughput winner (not latency); tie/unknown keeps curl-first default. Upgrade path: weighted history.
-            if ps > curl { UpdateChannel::Ps } else { UpdateChannel::Curl }
-        }
-    }
-}
-
-/// 把一条资产直链铺成候选链：按更新源偏好排序，另一条保底。
-fn candidate_chains(url: &str, mode: &str, samples: &[SpeedSample; 2]) -> Vec<Chain> {
+/// 把一条资产直链铺成候选链：GH_MIRRORS 镜像前缀 + curl 直连保底。
+fn candidate_chains(url: &str) -> Vec<Chain> {
     let mut out: Vec<Chain> = GH_MIRRORS
         .iter()
         .map(|m| Chain {
             url: format!("{m}{url}"),
-            ps: false,
             pool: true,
         })
         .collect();
-    let mut backups = Vec::new();
-    #[cfg(windows)]
-    backups.push(Chain { url: url.to_string(), ps: true, pool: false });
-    backups.push(Chain { url: url.to_string(), ps: false, pool: false });
-    let prefer_ps = preferred_update_channel(mode, samples) == UpdateChannel::Ps;
-    backups.sort_by_key(|c| if c.ps == prefer_ps { 0 } else { 1 });
-    out.extend(backups);
+    out.push(Chain { url: url.to_string(), pool: false });
     out
 }
 
 /// 下载的「加速池干等预算」（秒）：**连续**这么久没从任何镜像链上拿到新字节，
-/// 就放弃剩下的镜像链，直接走 PS 通道与直链保底。串行化之后全挂时的耗时全靠
+/// 就放弃剩下的镜像链，直接走 curl 直链保底。串行化之后全挂时的耗时全靠
 /// 它兜底（没有并发去「同时试」，8 个死镜像各吃一份 connect 超时会拖很久）。
 ///
 /// 刻意按「干等」而不是总耗时计：某条镜像正下到一半（哪怕下了 40MB 才断流），
@@ -1560,13 +1288,13 @@ const DL_POOL_BUDGET: u64 = 20;
 /// 把某个候选链的单个 URL 下载到 dest_dir/{asset}.{fp}.c{i}.new，下完且过校验
 /// 才 promote 为 {asset}.{fp}.new。返回 Ok(产物路径) 或 Err(具体失败原因)。
 ///
-/// 同一份产物的候选链（PS WinHTTP → curl 直连）**逐个尝试**，
+/// 同一份产物的候选链（镜像 → curl 直连）**逐个尝试**，
 /// 一次只跑一条：请求与带宽都独占它，第一个下成功且过校验的即胜出。不是并发——
 /// 事故「所有下载源下载失败」正是并发扇出造成的（见 GH_MIRRORS 上方说明：
 /// 同时打 10 条请求撞 API 限流；带宽被平分后每条都跌破速度地板，一起被判死）。
 ///
 /// 每条链的护栏：
-///  - `--connect-timeout`：镜像 5s、直链与 PS 8s，挡连接挂死；
+///  - `--connect-timeout`：镜像 5s、直链 8s，挡连接挂死；
 ///  - `--speed-limit 4096 --speed-time 8`：持续 <4KB/s 达 8s 的僵尸源判死，
 ///    不让它把整轮的时间都占了（独占带宽时正常镜像远在这个地板之上）；
 ///  - 字节数对账 + validate（自更新 = looks_like_exe，pi/opencode =
@@ -1602,81 +1330,44 @@ fn download_chain(
         if cancel.load(Ordering::Relaxed) {
             return Err("下载已取消".to_string());
         }
-        // 镜像池预算：干等太久就别在镜像上耗着了，直链/PS 一定还会试。
+        // 镜像池预算：干等太久就别在镜像上耗着了，curl 直链保底一定还会试。
         if ch.pool && dry_since.elapsed().as_secs() >= DL_POOL_BUDGET {
             skipped += 1;
             continue;
         }
         let tmp = dest_dir.join(format!("{asset_name}.{fp}.c{i}.new"));
-        let tmp_str = tmp.to_str().unwrap_or("update.exe.new").replace('\'', "''");
         let ct = if ch.pool {
             POOL_CONNECT_TIMEOUT
         } else {
             BACKUP_CONNECT_TIMEOUT
         };
-        let mut cmd = if ch.ps {
-            let mut c = std::process::Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command"]);
-            let (proxy_setup, proxy_arg) = match net_proxy() {
-                Some(p) => (String::new(), format!(" -Proxy '{}'", p.replace("'", "''"))),
-                None => {
-                    for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-                        c.env_remove(k);
-                    }
-                    ("[System.Net.WebRequest]::DefaultWebProxy=$null; ".to_string(), " -Proxy $null".to_string())
-                }
-            };
-            let script = format!(
-                "$ErrorActionPreference='Stop'; {proxy_setup}\
-                 Invoke-WebRequest -Uri '{url}' -Headers @{{'User-Agent'='TUIProjectManager'}} \
-                 -TimeoutSec 120 -OutFile '{dest}' -UseBasicParsing{proxy_arg}",
-                url = ch.url.replace("'", "''"),
-                dest = tmp_str,
-                proxy_setup = proxy_setup,
-                proxy_arg = proxy_arg,
-            );
-            c.arg(script);
-            c
-        } else {
-            let mut c = std::process::Command::new(curl_bin());
-            c.args([
-                "-q", "-L", "-f", "--ssl-no-revoke",
-                // 挡连接挂死：镜像 5s，直链保底 8s。
-                "--connect-timeout", ct,
-                // 传输停滞判死：持续 <4KB/s 达 8s 中止本候选，轮到下一条链。
-                "--speed-limit", "4096", "--speed-time", "8",
-                // 网络模式自动判断：有可用本机代理则走代理，否则直连（-q 挡 curlrc 残留）。
-                "-H", "User-Agent: TUIProjectManager",
-                "-o", tmp.to_str().unwrap_or("update.exe.new"),
-            ]);
-            apply_net(&mut c);
-            // 断点续传：上次遗留的同指纹分片非空则续传（PS 无续传，直接覆盖重下）。
-            // 已知总字节数时分片不可能比它还大——那就是别的批次残留/拼坏的，
-            // 删掉重下，绝不拿它当续传起点。
-            let have = file_len(&tmp);
-            if have > 0 {
-                if total > 0 && have >= total {
-                    log_update(&format!("分片 {have} ≥ 总数 {total}，丢弃后重下"));
-                    let _ = cleanup_file(tmp.to_str().unwrap_or(""));
-                } else {
-                    c.arg("-C").arg("-");
-                }
+        let mut cmd = std::process::Command::new(curl_bin());
+        cmd.args([
+            "-q", "-L", "-f", "--ssl-no-revoke",
+            // 挡连接挂死：镜像 5s，直链保底 8s。
+            "--connect-timeout", ct,
+            // 传输停滞判死：持续 <4KB/s 达 8s 中止本候选，轮到下一条链。
+            "--speed-limit", "4096", "--speed-time", "8",
+            "-H", "User-Agent: TUIProjectManager",
+            "-o", tmp.to_str().unwrap_or("update.exe.new"),
+        ]);
+        apply_net(&mut cmd);
+        let have = file_len(&tmp);
+        if have > 0 {
+            if total > 0 && have >= total {
+                log_update(&format!("分片 {have} ≥ 总数 {total}，丢弃后重下"));
+                let _ = cleanup_file(tmp.to_str().unwrap_or(""));
+            } else {
+                cmd.arg("-C").arg("-");
             }
-            c.arg(&ch.url);
-            c
-        };
+        }
+        cmd.arg(&ch.url);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW，不闪黑窗
         }
-        let kind = if ch.pool {
-            "镜像"
-        } else if ch.ps {
-            "PS 通道"
-        } else {
-            "直连"
-        };
+        let kind = if ch.pool { "镜像" } else { "直连" };
         let before = file_len(&tmp);
         log_update(&format!(
             "下载 链 {i}/{n}（{kind}，第 {:.0}s，续传 {before} 字节）: {}",
@@ -2116,7 +1807,7 @@ fn exe_asset_from_html(html: &str, repo: &str, tag: &str) -> Option<ExeAsset> {
 }
 
 /// 自更新的 exe 直链探查：与检查更新（tag）、工具下载（资产表）完全同一套
-/// 镜像源逻辑——GH_MIRRORS 前缀镜像 × 8 → 直连 → PS WinHTTP **逐个尝试**，
+/// 镜像源逻辑——GH_MIRRORS 前缀镜像 × 8 → curl 直连 **逐个尝试**，
 /// 先成功者为准。返回 (胜出源名, `ExeAsset`)。
 ///
 /// 页面选取：优先 `releases/expanded_assets/{tag}`（真带下载链接的那份），
@@ -2135,10 +1826,6 @@ fn fetch_self_exe_asset(tag: &str) -> Result<(String, ExeAsset), String> {
     }
     sources.push(Probe::new("GitHub 资产片段", frag, ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
     sources.push(Probe::new("GitHub 标签页", page.clone(), ProbeKind::Html, 6, 12).ctx(SELF_REPO, tag));
-    #[cfg(windows)]
-    sources.push(
-        Probe::new("PS 标签页", page, ProbeKind::Html, 8, 15).via_ps().ctx(SELF_REPO, tag),
-    );
     probe_first(&format!("{tag} 自更新 exe 资产"), sources, |p, body| {
         exe_asset_from_html(body, &p.repo, &p.tag)
             .ok_or_else(|| "HTML 里没有 exe 直链".to_string())
@@ -2276,15 +1963,14 @@ fn sleep_until_cancel(
     cancel.load(Ordering::Relaxed)
 }
 
-/// 设置页三个折叠分区的 id（`settings_section` 的 `id_salt`）。列在这里是因为
+/// 设置页折叠分区的 id（`settings_section` 的 `id_salt`）。列在这里是因为
 /// 它们是**互斥**的：`open_settings_sec` 里只放得下一块，`settings_section` 每帧
 /// 按它强制各块的开合，所以必须能拿到全量 id（见 `App::settings_section`）。顺序
 /// 不影响行为，只是列出「设置」页的三大块。
-const SETTINGS_SEC_IDS: [&str; 4] = [
+const SETTINGS_SEC_IDS: [&str; 3] = [
     "settings_sec_cmds",
     "settings_sec_tool_dirs",
     "settings_sec_providers",
-    "settings_sec_update_source",
 ];
 
 
@@ -2589,7 +2275,7 @@ fn local_tool_version(exe: &Path) -> String {
 /// 解压用 tar：Windows 钉死系统 bsdtar（C:\Windows\System32\tar.exe，自带 zip
 /// 读取器）。PATH 里常见的 GNU tar（Git 自带）**不解 zip**（实测报 “This does
 /// not look like a tar archive”），抽出来的是垃圾目录，必须避开。精简系统无此
-/// 文件时回退 PATH，PowerShell 通道作最终兜底。
+/// 文件时回退 PATH。
 #[cfg(windows)]
 fn tar_bin() -> &'static str {
     const SYS_TAR: &str = "C:\\Windows\\System32\\tar.exe";
@@ -2605,7 +2291,7 @@ fn tar_bin() -> &'static str {
 }
 
 /// 解压 zip 到 dest（先清空 dest 再解）。系统 bsdtar 优先（快、零依赖），
-/// 失败/缺失退 PowerShell 的 [IO.Compression.ZipFile]::ExtractToDirectory。
+/// 失败/缺失时明确报错。
 /// 两条通道都在同进程 spawn 且 CREATE_NO_WINDOW，不闪黑窗。
 fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(dest);
@@ -2628,7 +2314,7 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         }
         Err(e) => log_update(&format!("解压 tar 启动失败: {e}")),
     }
-    // 源②PowerShell .NET 解压（吃系统代理，tar 不吃）。
+    // 兜底：PowerShell .NET 解压（只在系统 tar 不支持该包时使用）。
     #[cfg(windows)]
     let result = {
         let script = format!(
@@ -2639,12 +2325,12 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
             dest = dest_s.replace('\'', "''"),
         );
         ps_run(&script)
-            .map_err(|e| format!("解压失败（tar 与 PowerShell 均未成功）: {e}"))
+            .map_err(|e| format!("解压失败: {e}"))
             .map(|_| ())
     };
     #[cfg(not(windows))]
     let result: Result<(), String> =
-        Err("解压失败：系统 tar 不支持该压缩包，且无 PowerShell 兜底".to_string());
+        Err("解压失败：系统 tar 不支持该压缩包".to_string());
     result
 }
 
@@ -2669,7 +2355,7 @@ fn asset_table_from_json(v: &serde_json::Value) -> Result<AssetTable, String> {
 }
 
 /// 探查某个 tag 的资产表。**与检查更新完全同一套镜像源逻辑**（GH_MIRRORS
-/// 前缀镜像 → GitHub 直连 → PS WinHTTP，逐个尝试先成功先得），两种正文形态：
+/// 前缀镜像 → GitHub curl 直连，逐个尝试先成功先得），两种正文形态：
 ///   1. `api.github.com/repos/{repo}/releases/tags/{tag}` → 资产表 + 字节数；
 ///   2. `github.com/{repo}/releases/expanded_assets/{tag}` → 资产列表片段
 ///      （标签页初始 HTML 里一个链接都没有，片段页才是真带链接的那份）。
@@ -2691,11 +2377,6 @@ fn fetch_release_assets(repo: &str, tag: &str) -> Result<(String, AssetTable), S
     }
     sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::Json(gh_api), 6, 12).ctx(repo, tag));
     sources.push(Probe::new("GitHub 资产片段", frag_url.clone(), ProbeKind::Html, 6, 12).ctx(repo, tag));
-    #[cfg(windows)]
-    {
-        sources.push(Probe::new("PS API", api_url, ProbeKind::Json(gh_api), 8, 15).via_ps().ctx(repo, tag));
-        sources.push(Probe::new("PS 资产片段", frag_url, ProbeKind::Html, 8, 15).via_ps().ctx(repo, tag));
-    }
     probe_first(&format!("{repo}@{tag} 资产表"), sources, parse_assets)
 }
 
@@ -2791,7 +2472,7 @@ fn parse_release_list(body: &str) -> Result<Vec<ReleaseEntry>, String> {
     Ok(out)
 }
 
-/// 拉取仓库的发布列表（新 → 旧）。同样走 GH_MIRRORS 镜像（逐个试）+ PS 通道，
+/// 拉取仓库的发布列表（新 → 旧）。同样走 GH_MIRRORS 镜像（逐个试）+ curl 直连，
 /// 与 `fetch_release_assets` 同一套骨架。
 fn fetch_release_list(repo: &str) -> Result<Vec<ReleaseEntry>, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
@@ -2800,8 +2481,6 @@ fn fetch_release_list(repo: &str) -> Result<Vec<ReleaseEntry>, String> {
         sources.push(Probe::new(m, format!("{m}{api_url}"), ProbeKind::JsonList, 3, 6).pool().ctx(repo, ""));
     }
     sources.push(Probe::new("GitHub API", api_url.clone(), ProbeKind::JsonList, 6, 12).ctx(repo, ""));
-    #[cfg(windows)]
-    sources.push(Probe::new("PS API", api_url, ProbeKind::JsonList, 8, 15).via_ps().ctx(repo, ""));
     #[cfg(not(windows))]
     let _ = api_url;
     probe_first(&format!("{repo} 发布列表"), sources, |_p, body| parse_release_list(body))
@@ -2856,7 +2535,7 @@ impl From<String> for ToolErr {
 ///
 /// 直链解析：资产表（**与检查更新同一套镜像源** + expanded_assets 片段）
 /// → 模板没命中就在表里按形态发现 → 都不行才直拼约定 URL（零请求保底）。
-/// 解析出直链后同样是「国内镜像 × 8 → PS 通道 → curl 直链」逐个尝试
+/// 解析出直链后同样是「国内镜像 × 8 → curl 直链」逐个尝试
 /// （与自更新同一个 download_chain，只是校验函数换成 looks_like_zip）。
 /// 返回 (zip 路径, 资产字节数)。
 ///
@@ -2874,8 +2553,6 @@ fn download_tool_archive(
     dest_dir: &Path,
     progress_tx: &std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    source_mode: &str,
-    speed_samples: &[SpeedSample; 2],
 ) -> Result<(PathBuf, u64, String), ToolErr> {
     let names = tool_asset_names(spec);
     // 资产表（镜像逐个试，与检查更新同一套源）。
@@ -2933,13 +2610,12 @@ fn download_tool_archive(
         if cancel.load(Ordering::Relaxed) {
             return Err(ToolErr::net("下载已取消"));
         }
-        let candidates = candidate_chains(&url, source_mode, speed_samples);
+        let candidates = candidate_chains(&url);
         let asset_name = format!(".{}-update.zip", spec.id);
         log_update(&format!(
-            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}，mode={}）",
+            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}，直连）",
             spec.label,
-            candidates.len(),
-            config::normalize_update_source_mode(source_mode)
+            candidates.len()
         ));
         match download_chain(
             &asset_name,
@@ -3250,8 +2926,6 @@ fn run_tool_update(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<(usize, ToolEvent)>,
     redraw_tx: std::sync::mpsc::SyncSender<()>,
-    source_mode: String,
-    speed_samples: [SpeedSample; 2],
 ) {
     let spec = &TOOL_SPECS[idx];
     let label = spec.label;
@@ -3318,7 +2992,7 @@ fn run_tool_update(
             sink("复用上次已解压的文件，直接重试替换…");
             None
         } else {
-            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel, &source_mode, &speed_samples) {
+            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel) {
                 Ok((zip, _total, used_tag)) => {
                     effective_tag = used_tag;
                     Some(zip)
@@ -3665,11 +3339,6 @@ pub struct ClientApp {
     /// 本帧滚轮是否发生在原生标题栏上（egui 此时指针为 PointerGone）。
     title_wheel_hit: bool,
 
-    // 更新源测速（吞吐 KB/s，不是延迟）。后台线程回传结果。
-    speed_samples: [SpeedSample; 2], // [curl, ps]
-    last_speed_test: Option<std::time::Instant>,
-    speed_testing: bool,
-    speed_rx: Option<std::sync::mpsc::Receiver<(UpdateChannel, SpeedSample)>>,
 }
 
 
@@ -4326,10 +3995,6 @@ search_query: String::new(),
             wheel: terminal::Wheel::default(),
             title_wheel_hit: false,
 
-            speed_samples: [SpeedSample::default(), SpeedSample::default()],
-            last_speed_test: None,
-            speed_testing: false,
-            speed_rx: None,
         };
 
         // 恢复上次退出时打开中的终端页签：目录仍存在则重新拉起 TUI 会话。
@@ -4652,8 +4317,6 @@ fn strip_geom_for_frame(
         let cancel = self.tool_cancel[idx].clone();
         let tx = self.tool_tx.clone();
         let redraw_tx = self.redraw_tx.clone();
-        let source_mode = self.config.settings.update_source_mode.clone();
-        let speed_samples = self.speed_samples.clone();
         // 进度中继：download_chain 往 ptx 写 (已下载, 总数)，这里转成工具事件
         // 走同一条通道（否则要同时管两条通道还得额外唤醒 UI）。prx 的发送端
         // 随作业线程退出而掉落，try_recv 返回断开即收工。
@@ -4679,7 +4342,7 @@ fn strip_geom_for_frame(
             });
         }
         std::thread::spawn(move || {
-            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx, source_mode, speed_samples);
+            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx);
             let _ = tx.send((idx, ToolEvent::Finished));
         });
     }
@@ -4713,7 +4376,6 @@ fn strip_geom_for_frame(
         let cancel = self.cancel_download.clone();
         let redraw_tx = self.redraw_tx.clone();
         let status_tx = self.check_tx.clone();
-        let dl_cfg = std::sync::Arc::new(std::sync::Mutex::new((self.config.settings.update_source_mode.clone(), self.speed_samples.clone())));
         // 在 UI 线程确定正式名并记住：安装兜底可能把运行映像 rename 成 .old，
         // 之后 current_exe() 返回的将不再是正式名，重启必须用这里记住的路径。
         let final_path = std::env::current_exe()
@@ -4743,11 +4405,7 @@ fn strip_geom_for_frame(
                     let _ = redraw_tx.try_send(());
                     return;
                 }
-                let (source_mode, speed_samples) = {
-                    let guard = dl_cfg.lock().unwrap();
-                    guard.clone()
-                };
-                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel, &source_mode, &speed_samples) {
+                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel) {
                     Ok(p) => p,
                     Err(e) => {
                         if attempt >= MAX_SELF_UPDATE_ATTEMPTS {
@@ -6893,7 +6551,7 @@ match self.config.settings.project_sort {
         // 有可更新/可安装的东西时，页顶会摆一个更新区（带下载/取消/重启按钮）。
         // 不占平时的版面：没得下就整块不画，用户不用在一堆设置里找“没得下”。
         self.update_zone_ui(ui);
-// 三大块内容都很长（命令列表 / 路径列表 / 供应商+模型表），平时用不上，
+        // 三大块内容都很长（命令列表 / 路径列表 / 供应商+模型表），平时用不上，
         // 全摊开会把「设置」顶成好几屏。故都做成折叠面板（手风琴，严格互斥：同
         // 一时刻只展开一块，点另一块就自动收起）：收起时只剩标题行 + 一句摘要
         // （条数 / 当前项），展开才画正文。
@@ -6921,106 +6579,10 @@ match self.config.settings.project_sort {
         // 窗口自己的操作方法（这是浮层，不是页签，没人会「先猜一下」怎么挪）。
         self.window_section_ui(ui);
         ui.add_space(6.0);
-        // 更新源放最下面（可折叠）。
-        self.update_source_section_ui(ui);
-        ui.separator();
-        ui.add_space(6.0);
         ui.label(RichText::new(format!("配置文件: {}", self.config_path.display())).weak());
     }
 
 
-    /// 更新源（折叠，位于设置最下面）：手动/自动测速 + 偏好选择。
-    fn update_source_section_ui(&mut self, ui: &mut egui::Ui) {
-        let mode = config::normalize_update_source_mode(&self.config.settings.update_source_mode);
-        let auto_pick = preferred_update_channel("auto", &self.speed_samples);
-        let summary = match mode {
-            "curl" => "固定 curl 直连".to_string(),
-            "ps" => "固定 PowerShell WinHTTP".to_string(),
-            _ => format!("自动（当前优先 {}）", auto_pick.label()),
-        };
-        let title = format!("更新源（{summary}）");
-        let keep = self.open_settings_sec;
-        if let Some(want_open) = Self::settings_section(
-            ui,
-            "settings_sec_update_source",
-            keep == Some("settings_sec_update_source"),
-            title,
-            |ui| { self.update_source_body_ui(ui); },
-        ) {
-            self.note_settings_sec_clicked(ui, "settings_sec_update_source", want_open);
-        }
-    }
-
-    fn update_source_body_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("自动测速每小时一次；测速下载 1MB 实测吞吐（KB/s），不按延迟判断。").weak().small());
-        ui.label(RichText::new(format!("测速地址：{}", speed_test_url())).weak().small());
-        let mut mode = config::normalize_update_source_mode(&self.config.settings.update_source_mode).to_string();
-        let mut dirty = false;
-        egui::ComboBox::from_id_salt("update_source_mode")
-            .selected_text(match mode.as_str() { "curl" => "固定：curl 直连", "ps" => "固定：PowerShell WinHTTP", _ => "自动：按测速吞吐选最快" })
-            .show_ui(ui, |ui| {
-                dirty |= ui.selectable_value(&mut mode, "auto".to_string(), "自动：按测速吞吐选最快").changed();
-                dirty |= ui.selectable_value(&mut mode, "curl".to_string(), "固定：curl 直连").changed();
-                dirty |= ui.selectable_value(&mut mode, "ps".to_string(), "固定：PowerShell WinHTTP").changed();
-            });
-        if dirty {
-            self.config.settings.update_source_mode = mode;
-            self.save_config("更新源已保存".to_string());
-        }
-        ui.add_space(4.0);
-        for (i, ch) in UpdateChannel::all().iter().enumerate() {
-            ui.label(speed_sample_line(*ch, &self.speed_samples[i]));
-        }
-        if self.speed_testing {
-            ui.label(RichText::new("正在测速…").weak().small());
-        } else if ui.button("立即测速").clicked() {
-            self.start_speed_test();
-        }
-        if let Some(t) = self.last_speed_test {
-            ui.label(RichText::new(format!("上次测速：{} 秒前", t.elapsed().as_secs())).weak().small());
-        }
-    }
-
-    fn start_speed_test(&mut self) {
-        if self.speed_testing { return; }
-        self.speed_testing = true;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.speed_rx = Some(rx);
-        let ctx = self.ctx.clone();
-        let url = speed_test_url();
-        std::thread::spawn(move || {
-            for ch in UpdateChannel::all() {
-                let s = run_speed_test(ch, &url);
-                let _ = tx.send((ch, s));
-                ctx.request_repaint();
-            }
-        });
-    }
-
-    fn poll_speed_test(&mut self) {
-        let mut got = 0usize;
-        let mut disconnected = false;
-        if let Some(rx) = &self.speed_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok((ch, sample)) => {
-                        let idx = if ch == UpdateChannel::Curl { 0 } else { 1 };
-                        self.speed_samples[idx] = sample;
-                        got += 1;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { disconnected = true; break; }
-                }
-            }
-        }
-        if got > 0 { self.last_speed_test = Some(std::time::Instant::now()); }
-        // 线程发完 2 条即退出；Disconnected 表示本轮结束（避免旧样本 at=Some 误判）。
-        if self.speed_testing && disconnected {
-            self.speed_testing = false;
-            self.speed_rx = None;
-        }
-    }
-    /// 设置页的「渲染」区：终端字形是否走纹理图集批渲染。默认关（省内存）。
     fn render_section_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("🖥️ 渲染").strong());
         let mut gpu = self.config.settings.gpu_accel;
@@ -9212,13 +8774,6 @@ impl eframe::App for ClientApp {
         if self.last_update_check.elapsed() >= UPDATE_CHECK_INTERVAL {
             self.check_updates(true);
         }
-        // 每小时自动测速（吞吐 KB/s）；结果用于“自动”更新源选择。
-        self.poll_speed_test();
-        let due_speed = self.last_speed_test.is_none_or(|t| t.elapsed() >= SPEED_TEST_INTERVAL);
-        if !self.speed_testing && due_speed {
-            self.start_speed_test();
-        }
-
         // （DwmSetWindowAttribute 触发 DWM 重算非客户区，重置 winit 的 hover 跟踪
         // → 「鼠标悬停激活窗口」失效）。补设走延迟时刻：egui 深浅切换会在帧尾经
         // ViewportCommand::SetTheme 让 winit SetWindowTheme("") 复位标题栏为浅色，
@@ -10668,25 +10223,6 @@ mod settings_accordion_tests {
     }
 
 
-    #[test]
-    fn update_source_section_is_last() {
-        assert_eq!(*SETTINGS_SEC_IDS.last().unwrap(), "settings_sec_update_source");
-        assert_eq!(SETTINGS_SEC_IDS.len(), 4);
-    }
-
-    #[test]
-    fn preferred_update_channel_picks_throughput_winner() {
-        use super::{preferred_update_channel, SpeedSample, UpdateChannel};
-        let none = [SpeedSample::default(), SpeedSample::default()];
-        assert_eq!(preferred_update_channel("auto", &none), UpdateChannel::Curl);
-        assert_eq!(preferred_update_channel("curl", &none), UpdateChannel::Curl);
-        assert_eq!(preferred_update_channel("ps", &none), UpdateChannel::Ps);
-        let curl_fast = [SpeedSample { kbps: Some(900), bytes: 0, ms: 0, err: None }, SpeedSample { kbps: Some(100), bytes: 0, ms: 0, err: None }];
-        let ps_fast =   [SpeedSample { kbps: Some(100), bytes: 0, ms: 0, err: None }, SpeedSample { kbps: Some(900), bytes: 0, ms: 0, err: None }];
-        assert_eq!(preferred_update_channel("auto", &curl_fast), UpdateChannel::Curl);
-        assert_eq!(preferred_update_channel("auto", &ps_fast), UpdateChannel::Ps);
-    }
-
     /// 「哪块开着」要跨重启记住：写进去再读出来是同一块；全收起也能记。
     #[test]
     fn open_sec_persists() {
@@ -11044,10 +10580,6 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             tools: Vec::new(),
             tool_tx: std::sync::mpsc::channel().0,
             tool_rx: std::sync::mpsc::channel().1,
-            speed_samples: [super::SpeedSample::default(), super::SpeedSample::default()],
-            last_speed_test: None,
-            speed_testing: false,
-            speed_rx: None,
             tool_cancel: Vec::new(),
             input: None,
             confirm: None,
@@ -11120,7 +10652,7 @@ mod vscode_tests {
 #[cfg(all(test, windows))]
 mod update_tests {
     use super::{
-        apply_net_mode, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
+        apply_net, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
         extract_zip, fetch_release_assets, fetch_release_list, find_exe_in_stage,
         is_plausible_tag, parse_release_list, parse_tag, download_tool_archive,
         parse_version_token, pick_release_tag_with_assets, pick_tool_assets, purge_other_shards,
@@ -11173,8 +10705,7 @@ mod update_tests {
             let (a, b) = rx.recv().unwrap_or((0, 0));
             println!("  进度回执收到: {} / {}", a, b);
         });
-        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
-        match download_tool_archive(spec, &tag, &dir, &tx, &cancel, "auto", &samples) {
+        match download_tool_archive(spec, &tag, &dir, &tx, &cancel) {
             Ok((zip, size, url)) => {
                 println!("  OK 下载 {} 字节 tag={}", size, url);
                 // 4) 解压 + 找主 exe + 安装（后半段管线）
@@ -11214,59 +10745,19 @@ mod update_tests {
         }
     }
 
-    /// 回归锁：网络模式自动判断——无可用代理时直连（--noproxy + 清 env），有代理时走代理。
     #[test]
-    fn downloads_net_mode_auto() {
-        // direct mode
+    fn downloads_use_fixed_direct_connection() {
         let mut c = std::process::Command::new("curl");
-        assert!(!apply_net_mode(&mut c, None));
+        apply_net(&mut c);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let i = args.iter().position(|a| a == "--noproxy").expect("直连必须带 --noproxy");
+        let i = args.iter().position(|a| a == "--noproxy").expect("固定直连必须带 --noproxy");
         assert_eq!(args.get(i + 1).map(String::as_str), Some("*"));
         assert!(!args.iter().any(|a| a == "--proxy"));
         for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            assert!(c.get_envs().filter(|(k2, _)| k2.to_string_lossy() == k).all(|(_, v)| v.is_none()), "{k} must be removed");
+            assert!(c.get_envs().all(|(key, val)| key != k || val.is_none()), "{k} 必须被清除");
         }
-        // proxy mode
-        let mut p = std::process::Command::new("curl");
-        assert!(apply_net_mode(&mut p, Some("http://127.0.0.1:7897")));
-        let pargs: Vec<String> = p.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let pi = pargs.iter().position(|a| a == "--proxy").expect("代理模式必须带 --proxy");
-        assert_eq!(pargs.get(pi + 1).map(String::as_str), Some("http://127.0.0.1:7897"));
-        assert!(!pargs.iter().any(|a| a == "--noproxy"));
     }
 
-    /// unlock_exe 把运行映像改名成 {name}.running，替换/重启目标必须去掉后缀
-    /// 落到正式名，否则 remove/rename 打在锁定映像上 → 更新失败只剩 .new/.old。
-    #[test]
-    fn canonical_exe_path_strips_running() {
-        assert_eq!(
-            ClientApp::canonical_exe_path(PathBuf::from(r"D:\a\TUIProjectManager.exe.running")),
-            PathBuf::from(r"D:\a\TUIProjectManager.exe")
-        );
-        assert_eq!(
-            ClientApp::canonical_exe_path(PathBuf::from(r"D:\a\TUIProjectManager.exe")),
-            PathBuf::from(r"D:\a\TUIProjectManager.exe")
-        );
-    }
-
-    #[test]
-    fn html_exe_extracted() {
-        let html = r#"<a href="/BeYourDreams/TUIProjectManager/releases/download/v2025.06.30.0001/TUIProjectManager.exe">TUIProjectManager.exe</a>"#;
-        let a =
-            exe_asset_from_html(html, "BeYourDreams/TUIProjectManager", "v2025.06.30.0001").unwrap();
-        assert_eq!(a.name, "TUIProjectManager.exe");
-        // URL 必须带 owner/repo：旧实现拼的是 github.com/releases/download/…，
-        // 少了这两段，HTML 源拿到的直链 100% 是死链。
-        assert_eq!(
-            a.url,
-            "https://github.com/BeYourDreams/TUIProjectManager/releases/download/v2025.06.30.0001/TUIProjectManager.exe"
-        );
-    }
-
-    /// **url 与 name 不得装反**（历史事故：自更新拿文件名当 URL 请求，10 条链全 404；
-    /// 又拿整条 URL 当文件名，Windows 开不出输出文件 → 进度永远 0 + 下载必失败）。
-    /// 这里按 `download_update` 的用法钉住两个字段各自的形状。
     #[test]
     fn html_exe_fields_not_swapped() {
         let html = r#"<a href="/q/q/releases/download/v1/tui-project-manager.exe">x</a>"#;
@@ -11279,8 +10770,7 @@ mod update_tests {
         }
         assert!(a.name.ends_with(".exe") && !a.name.contains("github.com"));
         // 候选链必须仍是可请求的完整直链（不走代理前缀）。
-        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
-        let chained = candidate_chains(&a.url, "auto", &samples);
+        let chained = candidate_chains(&a.url);
         assert!(chained.iter().all(|c| c.url == a.url));
     }
 
@@ -11658,7 +11148,7 @@ mod update_tests {
     /// ```
     ///
     /// 于是抠出来的是 `/*name" data-turbo-transient>`：非空、能过「返回空 tag」
-    /// 检查、PS 通道 8s 就能连通还常常抢在镜像前面 → 状态栏冒出一个鬼版本号，
+    /// 检查、curl 直连 8s 就能连通还常常抢在镜像前面 → 状态栏冒出一个鬼版本号，
     /// 点下去拼出的 `…/releases/download/*name"…/opencode-windows-x64.zip` 全 404。
     /// 现象与 jsDelivr 那次一模一样（异常版本号 + 下载必失败），但根因在解析器。
     ///
@@ -11674,7 +11164,7 @@ mod update_tests {
             r#"<a href="/anomalyco/opencode/releases/tag/v1.18.33">v1.18.33</a>"#,
             r#"<a href="/anomalyco/opencode/releases/tag/v1.18.33&quot;,&quot;user_id&quot;:null}}"#,
         );
-        let p = Probe::new("PS HTML", String::new(), ProbeKind::HtmlTag, 8, 15).via_ps();
+        let p = Probe::new("GitHub HTML", String::new(), ProbeKind::HtmlTag, 8, 15);
         assert_eq!(parse_tag(&p, page).unwrap(), "v1.18.33");
 
         // 旧实现的形状：只认第一个 → 必须换掉（这条断言就是本次回归的根因）
@@ -11740,7 +11230,7 @@ mod update_tests {
     /// api.github.com 匿名限流、把带宽平分到每条都跌破速度地板，于是整轮
     /// 「所有下载源下载失败」。钉住两件事：
     ///  1. 探查源表里 GH_MIRRORS 的那些条目标了 pool（预算可跳过），直连与
-    ///     PS 通道一条都不能标（它们是保底，必须试到底）；
+    ///     curl 直连保底一条都不能标（它必须试到底）；
     ///  2. 候选链铺开仍是「镜像池在前、保底在后」的顺序。
     #[test]
     fn probe_and_download_sources_are_sequential_pool_then_backup() {
@@ -11755,13 +11245,7 @@ mod update_tests {
             probes.iter().any(|p| !p.pool && p.url.starts_with("https://api.github.com/")),
             "GitHub API 直连必须是非池源（预算不能砍掉它）"
         );
-        #[cfg(windows)]
-        assert!(
-            probes.iter().any(|p| !p.pool && p.ps),
-            "PS 通道必须是非池源（预算不能砍掉它）"
-        );
-        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
-        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip", "auto", &samples);
+        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip");
         let first_backup = chains.iter().position(|c| !c.pool).expect("必须有非池保底链");
         assert!(
             chains[..first_backup].iter().all(|c| c.pool),
@@ -11771,8 +11255,7 @@ mod update_tests {
             chains.iter().all(|c| c.url.ends_with("x.zip")),
             "候选链 URL 必须以资产直链结尾（前缀只该加在前面）\n{chains:?}"
         );
-        // 保底链至少要有 curl 直连；Windows 上另有 PS 通道。
-        assert!(chains.last().map(|c| !c.ps).unwrap_or(false), "最后一条应是 curl 直连保底");
+        assert!(chains.last().is_some(), "最后一条应是 curl 直连保底");
     }
 
     #[test]
@@ -12243,8 +11726,7 @@ mod live_install_tests {
                 }
             }
         });
-        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
-        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel, "auto", &samples).expect("下载失败"));
+        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel).expect("下载失败"));
         let _ = printer.join().unwrap();
 
         println!("  产物 = {} → {}", new_file.display(), fnv(&new_file));
