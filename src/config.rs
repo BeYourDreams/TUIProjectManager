@@ -187,7 +187,13 @@ pub struct Settings {
     /// （把它清回 None）。
     #[serde(default)]
     pub settings_win_pos: Option<[f32; 2]>,
+
+    /// 更新源模式：auto/curl/ps。auto 按最近测速结果选下载速度更快的通道。
+    #[serde(default = "default_update_source_mode")]
+    pub update_source_mode: String,
 }
+
+fn default_update_source_mode() -> String { "auto".to_string() }
 
 /// 首页项目列表排序模式。升/降序仅作用于显示层（按名称首字），不修改
 /// config 里的原始数据；「默认顺序」展示原始数据顺序，自定义排序通过拖拽
@@ -222,6 +228,7 @@ impl Default for Settings {
             done_quiet_ms: default_done_quiet_ms(),
             gpu_accel: false,
             settings_win_pos: None,
+            update_source_mode: default_update_source_mode(),
         }
     }
 }
@@ -324,6 +331,16 @@ pub fn load_from(dir: &std::path::Path) -> Config {
 /// 一个语义上不存在的数。
 fn sanitize_settings(s: &mut Settings) {
     s.done_quiet_ms = clamp_done_quiet_ms(s.done_quiet_ms);
+    s.update_source_mode = normalize_update_source_mode(&s.update_source_mode).to_string();
+}
+
+/// 更新源模式归一化：未知值回落 auto，避免手改配置后行为不明。
+pub fn normalize_update_source_mode(v: &str) -> &'static str {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "curl" => "curl",
+        "ps" => "ps",
+        _ => "auto",
+    }
 }
 
 /// 启动命令列表去重（按 tui_command_key 等价判重，保留首次出现的写法）：
@@ -1018,6 +1035,17 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         save_to(&dir, &cfg).unwrap();
         assert!(!dir.join("config.json.tmp").exists(), "临时文件应已被 rename 掉");
         assert_eq!(load_from(&dir).tabs, cfg.tabs);
+    }
+
+    #[test]
+    fn update_source_mode_default_and_normalize() {
+        let mut s = Settings::default();
+        sanitize_settings(&mut s);
+        assert_eq!(s.update_source_mode, "auto");
+        assert_eq!(normalize_update_source_mode("auto"), "auto");
+        assert_eq!(normalize_update_source_mode("curl"), "curl");
+        assert_eq!(normalize_update_source_mode("ps"), "ps");
+        assert_eq!(normalize_update_source_mode("weird"), "auto");
     }
 
     /// 半截 JSON（断电/死机的典型残留）不许被下一次保存直接盖掉：

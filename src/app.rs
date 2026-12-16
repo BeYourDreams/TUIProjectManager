@@ -850,6 +850,106 @@ const SELF_REPO: &str = "BeYourDreams/TUIProjectManager";
 /// 本软件自身 Release 的页面前缀（资产片段 / 标签页 URL 拼在这里）。
 const SELF_REPO_PAGE: &str = "https://github.com/BeYourDreams/TUIProjectManager";
 
+const SPEED_TEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const SPEED_TEST_BYTES: u64 = 1024 * 1024; // 1MB 上限：测吞吐，不测延迟
+const SPEED_TEST_CONNECT_TIMEOUT: &str = "5";
+const SPEED_TEST_MAX_TIME: &str = "12";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateChannel { Curl, Ps }
+
+impl UpdateChannel {
+    fn id(self) -> &'static str { match self { Self::Curl => "curl", Self::Ps => "ps" } }
+    fn label(self) -> &'static str { match self { Self::Curl => "curl 直连", Self::Ps => "PowerShell WinHTTP" } }
+    fn all() -> [Self; 2] { [Self::Curl, Self::Ps] }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpeedSample {
+    kbps: Option<u64>, // None=未测/失败
+    bytes: u64,
+    ms: u64,
+    err: Option<String>,
+}
+
+fn speed_test_url() -> String {
+    // 用本仓库 latest/download 资产做真实下载测速（吞吐），不是 ping。
+    // ponytail: fixed 1MB range; ceiling is same asset/route as real update traffic, not per-mirror probing. Upgrade path: probe selected chain URL.
+    format!("{SELF_REPO_PAGE}/releases/latest/download/tui-project-manager.exe")
+}
+
+fn speed_sample_line(ch: UpdateChannel, s: &SpeedSample) -> String {
+    match (s.kbps, &s.err) {
+        (Some(k), _) => format!("{}：{} KB/s（{} KB / {:.1}s）", ch.label(), k, s.bytes / 1024, s.ms as f64 / 1000.0),
+        (None, Some(e)) => format!("{}：失败（{}）", ch.label(), e),
+        _ => format!("{}：未测速", ch.label()),
+    }
+}
+
+fn run_speed_test(ch: UpdateChannel, url: &str) -> SpeedSample {
+    let tmp = std::env::temp_dir().join(format!("tpm-speed-{}.bin", ch.id()));
+    let _ = std::fs::remove_file(&tmp);
+    let range = format!("0-{}", SPEED_TEST_BYTES - 1);
+    let t0 = Instant::now();
+    let status = (|| -> Result<std::process::ExitStatus, String> {
+        let mut cmd = match ch {
+            UpdateChannel::Curl => {
+                let mut c = std::process::Command::new(curl_bin());
+                c.args(["-q", "-L", "-f", "--ssl-no-revoke", "--connect-timeout", SPEED_TEST_CONNECT_TIMEOUT,
+                    "--max-time", SPEED_TEST_MAX_TIME, "--max-filesize", "1258296",
+                    "-r", &range, "-H", "User-Agent: TUIProjectManager",
+                    "-o"]);
+                c.arg(&tmp);
+                apply_net(&mut c);
+                c.arg(url);
+                c
+            }
+            UpdateChannel::Ps => {
+                #[cfg(not(windows))]
+                { return Err("仅 Windows".to_string()); }
+                #[cfg(windows)]
+                {
+                    let mut c = std::process::Command::new("powershell");
+                    c.args(["-NoProfile", "-NonInteractive", "-Command"]);
+                    let (proxy_setup, proxy_arg) = match net_proxy() {
+                        Some(p) => (format!("$p='{}';", p.replace("'", "''")), "$r.Proxy=New-Object Net.WebProxy($p);"),
+                        None => {
+                            for k in ["http_proxy","https_proxy","all_proxy","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"] { c.env_remove(k); }
+                            ("[System.Net.WebRequest]::DefaultWebProxy=$null;".to_string(), "$r.Proxy=$null;")
+                        }
+                    };
+                    let script = format!(
+                        "$ErrorActionPreference='Stop';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;{proxy_setup}$r=[Net.HttpWebRequest]::Create('{url}');$r.Method='GET';$r.UserAgent='TUIProjectManager';$r.Timeout=12000;$r.ReadWriteTimeout=12000;$r.AddRange(0,{max});{proxy_arg}$resp=$r.GetResponse();$s=$resp.GetResponseStream();$fs=[IO.File]::Create('{dest}');$buf=New-Object byte[] 65536;$total=0;$maxn={maxn};while($total -lt $maxn){{$want=[Math]::Min($buf.Length,$maxn-$total);$n=$s.Read($buf,0,$want);if($n -le 0){{break}};$fs.Write($buf,0,$n);$total+=$n}};$fs.Dispose();$s.Dispose();$resp.Dispose();",
+                        proxy_setup = proxy_setup,
+                        url = url.replace("'", "''"),
+                        max = SPEED_TEST_BYTES - 1,
+                        proxy_arg = proxy_arg,
+                        dest = tmp.to_str().unwrap_or("speed.bin").replace("'", "''"),
+                        maxn = SPEED_TEST_BYTES,
+                    );
+                    c.arg(script);
+                    c
+                }
+            }
+        };
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        cmd.status().map_err(|e| e.to_string())
+    })();
+    let ms = t0.elapsed().as_millis() as u64;
+    let bytes = file_len(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    match status {
+        Ok(st) if st.success() && bytes >= 64 * 1024 && ms > 0 => SpeedSample {
+            kbps: Some(((bytes as f64 / 1024.0) / (ms as f64 / 1000.0)).round() as u64),
+            bytes, ms, err: None,
+        },
+        Ok(st) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("HTTP/状态异常({})", st.code().unwrap_or(-1))) },
+        Err(e) => SpeedSample { kbps: None, bytes, ms, err: Some(e) },
+    }
+}
+
+
 /// 探查源的**正文形态**：既决定「怎么把正文取回来」，也决定「正文里挖什么」。
 ///
 /// 这套枚举 + 下面的 Probe/probe_first 就是「检查更新」的镜像源下载逻辑本身，
@@ -1184,6 +1284,8 @@ fn download_update(
     dest_dir: &Path,
     progress_tx: std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    source_mode: &str,
+    speed_samples: &[SpeedSample; 2],
 ) -> Result<String, String> {
     // 从 GitHub Release 里找 exe 直链。优先级：expanded_assets 资产片段
     // （github.com CDN、无限流、比 api.github.com 更易连通，且真的带下载链接）
@@ -1295,11 +1397,12 @@ fn download_update(
     // 接着上。单个 fallback 失败再试下一个候选文件名。
     let mut parts: Vec<String> = Vec::new();
     for (url, name) in fallback {
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, source_mode, speed_samples);
         log_update(&format!(
-            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}）",
+            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}，mode={}）",
             name,
-            candidates.len()
+            candidates.len(),
+            config::normalize_update_source_mode(source_mode)
         ));
         // 用户取消时立即停止本轮尝试。
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1408,8 +1511,21 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-/// 把一条资产直链铺成候选链：直连（+ Windows 下 PS WinHTTP）逐个尝试。
-fn candidate_chains(url: &str) -> Vec<Chain> {
+fn preferred_update_channel(mode: &str, samples: &[SpeedSample; 2]) -> UpdateChannel {
+    match config::normalize_update_source_mode(mode) {
+        "ps" => UpdateChannel::Ps,
+        "curl" => UpdateChannel::Curl,
+        _ => {
+            let curl = samples[0].kbps.unwrap_or(0);
+            let ps = samples[1].kbps.unwrap_or(0);
+            // ponytail: auto picks measured throughput winner (not latency); tie/unknown keeps curl-first default. Upgrade path: weighted history.
+            if ps > curl { UpdateChannel::Ps } else { UpdateChannel::Curl }
+        }
+    }
+}
+
+/// 把一条资产直链铺成候选链：按更新源偏好排序，另一条保底。
+fn candidate_chains(url: &str, mode: &str, samples: &[SpeedSample; 2]) -> Vec<Chain> {
     let mut out: Vec<Chain> = GH_MIRRORS
         .iter()
         .map(|m| Chain {
@@ -1418,21 +1534,13 @@ fn candidate_chains(url: &str) -> Vec<Chain> {
             pool: true,
         })
         .collect();
-    // PS/WinHTTP 通道吃系统代理（Steam++/Clash 系统代理模式能救直连被墙；不设
-    // DefaultWebProxy=$null——远端曾禁代理导致下载不了）。
+    let mut backups = Vec::new();
     #[cfg(windows)]
-    out.push(Chain {
-        url: url.to_string(),
-        ps: true,
-        pool: false,
-    });
-    // curl 直连兜底：Windows 下 PS 失败（无 PowerShell 等）时仍有它；非 Windows
-    // 更是唯一通道。
-    out.push(Chain {
-        url: url.to_string(),
-        ps: false,
-        pool: false,
-    });
+    backups.push(Chain { url: url.to_string(), ps: true, pool: false });
+    backups.push(Chain { url: url.to_string(), ps: false, pool: false });
+    let prefer_ps = preferred_update_channel(mode, samples) == UpdateChannel::Ps;
+    backups.sort_by_key(|c| if c.ps == prefer_ps { 0 } else { 1 });
+    out.extend(backups);
     out
 }
 
@@ -2168,10 +2276,11 @@ fn sleep_until_cancel(
 /// 它们是**互斥**的：`open_settings_sec` 里只放得下一块，`settings_section` 每帧
 /// 按它强制各块的开合，所以必须能拿到全量 id（见 `App::settings_section`）。顺序
 /// 不影响行为，只是列出「设置」页的三大块。
-const SETTINGS_SEC_IDS: [&str; 3] = [
+const SETTINGS_SEC_IDS: [&str; 4] = [
     "settings_sec_cmds",
     "settings_sec_tool_dirs",
     "settings_sec_providers",
+    "settings_sec_update_source",
 ];
 
 
@@ -2761,6 +2870,8 @@ fn download_tool_archive(
     dest_dir: &Path,
     progress_tx: &std::sync::mpsc::Sender<(u64, u64)>,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    source_mode: &str,
+    speed_samples: &[SpeedSample; 2],
 ) -> Result<(PathBuf, u64, String), ToolErr> {
     let names = tool_asset_names(spec);
     // 资产表（镜像逐个试，与检查更新同一套源）。
@@ -2818,12 +2929,13 @@ fn download_tool_archive(
         if cancel.load(Ordering::Relaxed) {
             return Err(ToolErr::net("下载已取消"));
         }
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, source_mode, speed_samples);
         let asset_name = format!(".{}-update.zip", spec.id);
         log_update(&format!(
-            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}）",
+            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}，mode={}）",
             spec.label,
-            candidates.len()
+            candidates.len(),
+            config::normalize_update_source_mode(source_mode)
         ));
         match download_chain(
             &asset_name,
@@ -3134,6 +3246,8 @@ fn run_tool_update(
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<(usize, ToolEvent)>,
     redraw_tx: std::sync::mpsc::SyncSender<()>,
+    source_mode: String,
+    speed_samples: [SpeedSample; 2],
 ) {
     let spec = &TOOL_SPECS[idx];
     let label = spec.label;
@@ -3200,7 +3314,7 @@ fn run_tool_update(
             sink("复用上次已解压的文件，直接重试替换…");
             None
         } else {
-            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel) {
+            match download_tool_archive(spec, tag, &install_dir, &progress_tx, &cancel, &source_mode, &speed_samples) {
                 Ok((zip, _total, used_tag)) => {
                     effective_tag = used_tag;
                     Some(zip)
@@ -3546,6 +3660,12 @@ pub struct ClientApp {
     wheel: terminal::Wheel,
     /// 本帧滚轮是否发生在原生标题栏上（egui 此时指针为 PointerGone）。
     title_wheel_hit: bool,
+
+    // 更新源测速（吞吐 KB/s，不是延迟）。后台线程回传结果。
+    speed_samples: [SpeedSample; 2], // [curl, ps]
+    last_speed_test: Option<std::time::Instant>,
+    speed_testing: bool,
+    speed_rx: Option<std::sync::mpsc::Receiver<(UpdateChannel, SpeedSample)>>,
 }
 
 
@@ -4201,6 +4321,11 @@ search_query: String::new(),
             pending_relaunch: Vec::new(),
             wheel: terminal::Wheel::default(),
             title_wheel_hit: false,
+
+            speed_samples: [SpeedSample::default(), SpeedSample::default()],
+            last_speed_test: None,
+            speed_testing: false,
+            speed_rx: None,
         };
 
         // 恢复上次退出时打开中的终端页签：目录仍存在则重新拉起 TUI 会话。
@@ -4523,6 +4648,8 @@ fn strip_geom_for_frame(
         let cancel = self.tool_cancel[idx].clone();
         let tx = self.tool_tx.clone();
         let redraw_tx = self.redraw_tx.clone();
+        let source_mode = self.config.settings.update_source_mode.clone();
+        let speed_samples = self.speed_samples.clone();
         // 进度中继：download_chain 往 ptx 写 (已下载, 总数)，这里转成工具事件
         // 走同一条通道（否则要同时管两条通道还得额外唤醒 UI）。prx 的发送端
         // 随作业线程退出而掉落，try_recv 返回断开即收工。
@@ -4548,7 +4675,7 @@ fn strip_geom_for_frame(
             });
         }
         std::thread::spawn(move || {
-            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx);
+            run_tool_update(idx, tag, install_dir, ptx, cancel, tx.clone(), redraw_tx, source_mode, speed_samples);
             let _ = tx.send((idx, ToolEvent::Finished));
         });
     }
@@ -4582,6 +4709,7 @@ fn strip_geom_for_frame(
         let cancel = self.cancel_download.clone();
         let redraw_tx = self.redraw_tx.clone();
         let status_tx = self.check_tx.clone();
+        let dl_cfg = std::sync::Arc::new(std::sync::Mutex::new((self.config.settings.update_source_mode.clone(), self.speed_samples.clone())));
         // 在 UI 线程确定正式名并记住：安装兜底可能把运行映像 rename 成 .old，
         // 之后 current_exe() 返回的将不再是正式名，重启必须用这里记住的路径。
         let final_path = std::env::current_exe()
@@ -4611,7 +4739,11 @@ fn strip_geom_for_frame(
                     let _ = redraw_tx.try_send(());
                     return;
                 }
-                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel) {
+                let (source_mode, speed_samples) = {
+                    let guard = dl_cfg.lock().unwrap();
+                    guard.clone()
+                };
+                let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel, &source_mode, &speed_samples) {
                     Ok(p) => p,
                     Err(e) => {
                         if attempt >= MAX_SELF_UPDATE_ATTEMPTS {
@@ -6784,12 +6916,105 @@ match self.config.settings.project_sort {
         ui.add_space(12.0);
         // 窗口自己的操作方法（这是浮层，不是页签，没人会「先猜一下」怎么挪）。
         self.window_section_ui(ui);
+        ui.add_space(6.0);
+        // 更新源放最下面（可折叠）。
+        self.update_source_section_ui(ui);
         ui.separator();
         ui.add_space(6.0);
         ui.label(RichText::new(format!("配置文件: {}", self.config_path.display())).weak());
     }
 
 
+    /// 更新源（折叠，位于设置最下面）：手动/自动测速 + 偏好选择。
+    fn update_source_section_ui(&mut self, ui: &mut egui::Ui) {
+        let mode = config::normalize_update_source_mode(&self.config.settings.update_source_mode);
+        let auto_pick = preferred_update_channel("auto", &self.speed_samples);
+        let summary = match mode {
+            "curl" => "固定 curl 直连".to_string(),
+            "ps" => "固定 PowerShell WinHTTP".to_string(),
+            _ => format!("自动（当前优先 {}）", auto_pick.label()),
+        };
+        let title = format!("更新源（{summary}）");
+        let keep = self.open_settings_sec;
+        if let Some(want_open) = Self::settings_section(
+            ui,
+            "settings_sec_update_source",
+            keep == Some("settings_sec_update_source"),
+            title,
+            |ui| { self.update_source_body_ui(ui); },
+        ) {
+            self.note_settings_sec_clicked(ui, "settings_sec_update_source", want_open);
+        }
+    }
+
+    fn update_source_body_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("自动测速每小时一次；测速下载 1MB 实测吞吐（KB/s），不按延迟判断。").weak().small());
+        let mut mode = config::normalize_update_source_mode(&self.config.settings.update_source_mode).to_string();
+        let mut dirty = false;
+        egui::ComboBox::from_id_salt("update_source_mode")
+            .selected_text(match mode.as_str() { "curl" => "固定：curl 直连", "ps" => "固定：PowerShell WinHTTP", _ => "自动：按测速吞吐选最快" })
+            .show_ui(ui, |ui| {
+                dirty |= ui.selectable_value(&mut mode, "auto".to_string(), "自动：按测速吞吐选最快").changed();
+                dirty |= ui.selectable_value(&mut mode, "curl".to_string(), "固定：curl 直连").changed();
+                dirty |= ui.selectable_value(&mut mode, "ps".to_string(), "固定：PowerShell WinHTTP").changed();
+            });
+        if dirty {
+            self.config.settings.update_source_mode = mode;
+            self.save_config("更新源已保存".to_string());
+        }
+        ui.add_space(4.0);
+        for (i, ch) in UpdateChannel::all().iter().enumerate() {
+            ui.label(speed_sample_line(*ch, &self.speed_samples[i]));
+        }
+        if self.speed_testing {
+            ui.label(RichText::new("正在测速…").weak().small());
+        } else if ui.button("立即测速").clicked() {
+            self.start_speed_test();
+        }
+        if let Some(t) = self.last_speed_test {
+            ui.label(RichText::new(format!("上次测速：{} 秒前", t.elapsed().as_secs())).weak().small());
+        }
+    }
+
+    fn start_speed_test(&mut self) {
+        if self.speed_testing { return; }
+        self.speed_testing = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.speed_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        let url = speed_test_url();
+        std::thread::spawn(move || {
+            for ch in UpdateChannel::all() {
+                let s = run_speed_test(ch, &url);
+                let _ = tx.send((ch, s));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn poll_speed_test(&mut self) {
+        let mut got = 0usize;
+        let mut disconnected = false;
+        if let Some(rx) = &self.speed_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok((ch, sample)) => {
+                        let idx = if ch == UpdateChannel::Curl { 0 } else { 1 };
+                        self.speed_samples[idx] = sample;
+                        got += 1;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { disconnected = true; break; }
+                }
+            }
+        }
+        if got > 0 { self.last_speed_test = Some(std::time::Instant::now()); }
+        // 线程发完 2 条即退出；Disconnected 表示本轮结束（避免旧样本 at=Some 误判）。
+        if self.speed_testing && disconnected {
+            self.speed_testing = false;
+            self.speed_rx = None;
+        }
+    }
     /// 设置页的「渲染」区：终端字形是否走纹理图集批渲染。默认关（省内存）。
     fn render_section_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("🖥️ 渲染").strong());
@@ -8982,6 +9207,12 @@ impl eframe::App for ClientApp {
         if self.last_update_check.elapsed() >= UPDATE_CHECK_INTERVAL {
             self.check_updates(true);
         }
+        // 每小时自动测速（吞吐 KB/s）；结果用于“自动”更新源选择。
+        self.poll_speed_test();
+        let due_speed = self.last_speed_test.is_none_or(|t| t.elapsed() >= SPEED_TEST_INTERVAL);
+        if !self.speed_testing && due_speed {
+            self.start_speed_test();
+        }
 
         // （DwmSetWindowAttribute 触发 DWM 重算非客户区，重置 winit 的 hover 跟踪
         // → 「鼠标悬停激活窗口」失效）。补设走延迟时刻：egui 深浅切换会在帧尾经
@@ -10432,6 +10663,25 @@ mod settings_accordion_tests {
     }
 
 
+    #[test]
+    fn update_source_section_is_last() {
+        assert_eq!(*SETTINGS_SEC_IDS.last().unwrap(), "settings_sec_update_source");
+        assert_eq!(SETTINGS_SEC_IDS.len(), 4);
+    }
+
+    #[test]
+    fn preferred_update_channel_picks_throughput_winner() {
+        use super::{preferred_update_channel, SpeedSample, UpdateChannel};
+        let none = [SpeedSample::default(), SpeedSample::default()];
+        assert_eq!(preferred_update_channel("auto", &none), UpdateChannel::Curl);
+        assert_eq!(preferred_update_channel("curl", &none), UpdateChannel::Curl);
+        assert_eq!(preferred_update_channel("ps", &none), UpdateChannel::Ps);
+        let curl_fast = [SpeedSample { kbps: Some(900), bytes: 0, ms: 0, err: None }, SpeedSample { kbps: Some(100), bytes: 0, ms: 0, err: None }];
+        let ps_fast =   [SpeedSample { kbps: Some(100), bytes: 0, ms: 0, err: None }, SpeedSample { kbps: Some(900), bytes: 0, ms: 0, err: None }];
+        assert_eq!(preferred_update_channel("auto", &curl_fast), UpdateChannel::Curl);
+        assert_eq!(preferred_update_channel("auto", &ps_fast), UpdateChannel::Ps);
+    }
+
     /// 「哪块开着」要跨重启记住：写进去再读出来是同一块；全收起也能记。
     #[test]
     fn open_sec_persists() {
@@ -10789,6 +11039,10 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             tools: Vec::new(),
             tool_tx: std::sync::mpsc::channel().0,
             tool_rx: std::sync::mpsc::channel().1,
+            speed_samples: [super::SpeedSample::default(), super::SpeedSample::default()],
+            last_speed_test: None,
+            speed_testing: false,
+            speed_rx: None,
             tool_cancel: Vec::new(),
             input: None,
             confirm: None,
@@ -10914,7 +11168,8 @@ mod update_tests {
             let (a, b) = rx.recv().unwrap_or((0, 0));
             println!("  进度回执收到: {} / {}", a, b);
         });
-        match download_tool_archive(spec, &tag, &dir, &tx, &cancel) {
+        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
+        match download_tool_archive(spec, &tag, &dir, &tx, &cancel, "auto", &samples) {
             Ok((zip, size, url)) => {
                 println!("  OK 下载 {} 字节 tag={}", size, url);
                 // 4) 解压 + 找主 exe + 安装（后半段管线）
@@ -11019,7 +11274,8 @@ mod update_tests {
         }
         assert!(a.name.ends_with(".exe") && !a.name.contains("github.com"));
         // 候选链必须仍是可请求的完整直链（不走代理前缀）。
-        let chained = candidate_chains(&a.url);
+        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
+        let chained = candidate_chains(&a.url, "auto", &samples);
         assert!(chained.iter().all(|c| c.url == a.url));
     }
 
@@ -11499,7 +11755,8 @@ mod update_tests {
             probes.iter().any(|p| !p.pool && p.ps),
             "PS 通道必须是非池源（预算不能砍掉它）"
         );
-        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip");
+        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
+        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip", "auto", &samples);
         let first_backup = chains.iter().position(|c| !c.pool).expect("必须有非池保底链");
         assert!(
             chains[..first_backup].iter().all(|c| c.pool),
@@ -11981,7 +12238,8 @@ mod live_install_tests {
                 }
             }
         });
-        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel).expect("下载失败"));
+        let samples = [super::SpeedSample::default(), super::SpeedSample::default()];
+        let new_file = PathBuf::from(download_update(&tag, &dir, tx, &cancel, "auto", &samples).expect("下载失败"));
         let _ = printer.join().unwrap();
 
         println!("  产物 = {} → {}", new_file.display(), fnv(&new_file));
