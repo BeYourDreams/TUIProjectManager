@@ -919,7 +919,7 @@ fn run_speed_test(ch: UpdateChannel, url: &str) -> SpeedSample {
                         }
                     };
                     let script = format!(
-                        "$ErrorActionPreference='Stop';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;{proxy_setup}$r=[Net.HttpWebRequest]::Create('{url}');$r.Method='GET';$r.UserAgent='TUIProjectManager';$r.Timeout=12000;$r.ReadWriteTimeout=12000;$r.AddRange(0,{max});{proxy_arg}$resp=$r.GetResponse();$s=$resp.GetResponseStream();$fs=[IO.File]::Create('{dest}');$buf=New-Object byte[] 65536;$total=0;$maxn={maxn};while($total -lt $maxn){{$want=[Math]::Min($buf.Length,$maxn-$total);$n=$s.Read($buf,0,$want);if($n -le 0){{break}};$fs.Write($buf,0,$n);$total+=$n}};$fs.Dispose();$s.Dispose();$resp.Dispose();",
+                        "$ErrorActionPreference='Stop';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;{proxy_setup}$r=[Net.HttpWebRequest]::Create('{url}');$r.Method='GET';$r.UserAgent='TUIProjectManager';$r.Timeout=12000;$r.ReadWriteTimeout=12000;$r.AddRange(0,{max});{proxy_arg}$resp=$r.GetResponse();$s=$resp.GetResponseStream();$fs=[IO.File]::Create('{dest}');$buf=New-Object byte[] 65536;$total=0;$maxn={maxn};try{{while($total -lt $maxn){{$want=[Math]::Min($buf.Length,$maxn-$total);$n=$s.Read($buf,0,$want);if($n -le 0){{break}};$fs.Write($buf,0,$n);$total+=$n}}}}catch{{}}finally{{$fs.Dispose();$s.Dispose();$resp.Dispose();}}",
                         proxy_setup = proxy_setup,
                         url = url.replace("'", "''"),
                         max = SPEED_TEST_BYTES - 1,
@@ -939,13 +939,17 @@ fn run_speed_test(ch: UpdateChannel, url: &str) -> SpeedSample {
     let ms = t0.elapsed().as_millis() as u64;
     let bytes = file_len(&tmp);
     let _ = std::fs::remove_file(&tmp);
+    // ponytail: curl -f/--max-filesize/--max-time can exit non-zero after downloading real bytes (28/63); partial throughput is still a valid sample. ceiling: <64KB could be an error body, so keep that as failure. Upgrade path: verify HTTP 206/Content-Range.
+    let ok = bytes >= 64 * 1024 && ms > 0;
     match status {
-        Ok(st) if st.success() && bytes >= 64 * 1024 && ms > 0 => SpeedSample {
+        _ if ok => SpeedSample {
             kbps: Some(((bytes as f64 / 1024.0) / (ms as f64 / 1000.0)).round() as u64),
-            bytes, ms, err: None,
+            bytes,
+            ms,
+            err: None,
         },
-        Ok(st) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("HTTP/状态异常({})", st.code().unwrap_or(-1))) },
-        Err(e) => SpeedSample { kbps: None, bytes, ms, err: Some(e) },
+        Ok(st) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("HTTP/状态异常({})，{} KB/{:.1}s", st.code().unwrap_or(-1), bytes / 1024, ms as f64 / 1000.0)) },
+        Err(e) => SpeedSample { kbps: None, bytes, ms, err: Some(format!("{e}，{} KB/{:.1}s", bytes / 1024, ms as f64 / 1000.0)) },
     }
 }
 
@@ -6949,6 +6953,7 @@ match self.config.settings.project_sort {
 
     fn update_source_body_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("自动测速每小时一次；测速下载 1MB 实测吞吐（KB/s），不按延迟判断。").weak().small());
+        ui.label(RichText::new(format!("测速地址：{}", speed_test_url())).weak().small());
         let mut mode = config::normalize_update_source_mode(&self.config.settings.update_source_mode).to_string();
         let mut dirty = false;
         egui::ComboBox::from_id_salt("update_source_mode")
