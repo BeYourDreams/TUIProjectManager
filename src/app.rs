@@ -3726,10 +3726,21 @@ fn refresh_tab_state(s: &crate::session::Session, now_ms: u64, done_quiet_ms: u6
     let snap = s.state_icon.load(Ordering::Relaxed);
     let exited = s.exited.load(Ordering::Acquire);
     let loading = s.loading_active(now_ms);
+    let prog = s.prog_state.load(Ordering::Relaxed);
     // 状态只看最近一次屏幕活动（任意可见格变化，含单格动画/进度）。
     let last_change = s.last_activity_ms();
-    if !state_due(last_check, now_ms, last_change, snap, exited, loading) {
-        return;
+    // OSC 7501 是程序自报的可靠信号：不走扫描/刷新的 1s 门限，也不吃「判完成延迟」
+    // （done_quiet_ms 只对屏幕启发式生效）。状态变化立刻反映。
+    if prog == 0 {
+        if !state_due(last_check, now_ms, last_change, snap, exited, loading) {
+            return;
+        }
+    } else {
+        let want = icon_code_with_prog(prog, exited, loading, ICON_EMPTY);
+        let flags = ((exited as u8) * SNAP_EXITED) | ((loading as u8) * SNAP_LOADING);
+        if snap == (want | flags) && last_check != 0 {
+            return;
+        }
     }
     s.state_check_ms.store(now_ms, Ordering::Relaxed);
     let code = session_icon_code(s, s.has_been_viewed.load(Ordering::Relaxed), now_ms, done_quiet_ms);
@@ -3763,7 +3774,8 @@ fn tab_icon_from_snap(
     done_quiet_ms: u64,
 ) -> Option<&'static str> {
     // 直接按当前真实状态算，不再经 1s 采样快照中转：采样/快照的迟滞本身就是
-    // 「页签状态跟实际不一致」的来源。通知侧仍走 refresh_tab_state 的 1s 门限。
+    // 「页签状态跟实际不一致」的来源。通知侧仍走 refresh_tab_state：启发式 1s 门限 /
+    // OSC 7501 自报立即生效（不吃 done_quiet_ms）。
     let code = session_icon_code(s, viewed, now_ms, done_quiet_ms);
     if viewed && code == ICON_DONE {
         return None;
