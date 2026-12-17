@@ -654,10 +654,19 @@ enum NetOverride {
 thread_local! {
     static NET_OVERRIDE: std::cell::RefCell<NetOverride> =
         std::cell::RefCell::new(NetOverride::Auto);
+    static PREFER_MIRROR: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 fn set_net_override(mode: NetOverride) {
     NET_OVERRIDE.with(|o| *o.borrow_mut() = mode);
+}
+
+fn set_prefer_mirror(v: bool) {
+    PREFER_MIRROR.with(|p| p.set(v));
+}
+
+fn prefer_mirror() -> bool {
+    PREFER_MIRROR.with(|p| p.get())
 }
 
 fn normalize_proxy_url(raw: &str) -> Option<String> {
@@ -1315,11 +1324,12 @@ fn download_update(
     // 接着上。单个 fallback 失败再试下一个候选文件名。
     let mut parts: Vec<String> = Vec::new();
     for (url, name) in fallback {
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, prefer_mirror());
         log_update(&format!(
-            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}，直连）",
+            "下载 {} 逐个尝试 {} 个候选链（tag={tag}，total={total}，镜像优先={}）",
             name,
-            candidates.len()
+            candidates.len(),
+            prefer_mirror()
         ));
         // 用户取消时立即停止本轮尝试。
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1354,8 +1364,13 @@ fn download_update(
     Err(format!("所有下载源失败：{}", parts.join("；")))
 }
 
-// 保留常量形状：相关探查/下载链代码仍按“池(可空) + 直连/PS 兜底”统一构建。
-const GH_MIRRORS: &[&str] = &[];
+/// GitHub Release 加速镜像前缀（{mirror}{原始URL}）。仅作下载兜底，失败/坏包会被校验剔除。
+// ponytail: 镜像会失效；坏了由 download_chain 校验+换链兜底，新增只改这一行。
+const GH_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://gh-proxy.net/",
+];
 
 /// 下载分片的指纹（FNV-1a 64 → 8 位十六进制）：分片文件名里必须带上它。
 ///
@@ -1425,16 +1440,21 @@ struct Chain {
 const POOL_CONNECT_TIMEOUT: &str = "5";
 const BACKUP_CONNECT_TIMEOUT: &str = "8";
 
-/// 把一条资产直链铺成候选链：GH_MIRRORS 镜像前缀 + curl 直连保底。
-fn candidate_chains(url: &str) -> Vec<Chain> {
-    let mut out: Vec<Chain> = GH_MIRRORS
+/// 把一条资产直链铺成候选链：按 prefer_mirror 决定镜像与直连先后（都保留，失败换链）。
+fn candidate_chains(url: &str, prefer_mirror: bool) -> Vec<Chain> {
+    let mut mirrors: Vec<Chain> = GH_MIRRORS
         .iter()
-        .map(|m| Chain {
-            url: format!("{m}{url}"),
-            pool: true,
-        })
+        .map(|m| Chain { url: format!("{m}{url}"), pool: true })
         .collect();
-    out.push(Chain { url: url.to_string(), pool: false });
+    let direct = Chain { url: url.to_string(), pool: false };
+    let mut out = Vec::with_capacity(mirrors.len() + 1);
+    if prefer_mirror {
+        out.append(&mut mirrors);
+        out.push(direct);
+    } else {
+        out.push(direct);
+        out.append(&mut mirrors);
+    }
     out
 }
 
@@ -2109,11 +2129,11 @@ fn retry_backoff(attempt: u32) -> std::time::Duration {
 /// 下一次重试将采用的网络通道文案（与实际 set_net_override 的分支保持一致）。
 fn retry_mode_label(attempt: u32) -> String {
     match attempt {
-        2 => "直连".to_string(),
-        4 => detect_proxy_url()
+        1 => detect_proxy_url()
             .map(|u| format!("代理 {u}"))
-            .unwrap_or_else(|| "自动（直连）".to_string()),
-        _ => "自动".to_string(),
+            .unwrap_or_else(|| "代理（未检测到，回退直连）".to_string()),
+        2 => "直连".to_string(),
+        _ => "镜像".to_string(),
     }
 }
 
@@ -2784,12 +2804,13 @@ fn download_tool_archive(
         if cancel.load(Ordering::Relaxed) {
             return Err(ToolErr::net("下载已取消"));
         }
-        let candidates = candidate_chains(&url);
+        let candidates = candidate_chains(&url, prefer_mirror());
         let asset_name = format!(".{}-update.zip", spec.id);
         log_update(&format!(
-            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}，直连）",
+            "工具下载 {} {name} 逐个尝试 {} 个候选链（tag={tag}，镜像优先={}）",
             spec.label,
-            candidates.len()
+            candidates.len(),
+            prefer_mirror()
         ));
         match download_chain(
             &asset_name,
@@ -3085,13 +3106,10 @@ fn check_tool_update(idx: usize, dirs: Vec<PathBuf>, use_path: bool) -> ToolEven
 }
 
 /// 工具更新的后台作业：下载 → 解压 → 备份 .old → 替换 → 同步其余文件 →
-/// 清理暂存。失败（下载源全挂 / 解压失败 / 产物损坏）3 秒后整链重来，
-/// 连续失败超过 MAX_TOOL_ATTEMPTS 次收手（自更新是无限重试，工具这边多了
-/// 一次就要重下 60MB 压缩包，不宜无限烧流量）。取消信号置位立即退出。
-/// 事件通过 tool_tx 报回 UI。
+/// 清理暂存。失败按 代理→直连→镜像 切换重试，超过 MAX_TOOL_ATTEMPTS 次收手。
+/// 取消信号置位立即退出。事件通过 tool_tx 报回 UI。
 ///
-/// tag 传 None = 本机还没装（检查时未检测到），版本号在作业内现查；这样即使
-/// 检查更新时网络不通、没拿到 tag，状态栏那个「⬇ 安装」按钮照样能用。
+/// tag 传 None = 本机还没装（检查时未检测到），版本号在作业内现查。
 fn run_tool_update(
     idx: usize,
     mut tag: Option<String>,
@@ -3138,6 +3156,16 @@ fn run_tool_update(
             ));
             return;
         }
+        // 本轮网络策略：1=代理 2=直连 3+=镜像兜底（与自更新一致）。
+        let (mode, prefer_mirror_now) = match attempt {
+            1 => (detect_proxy_url().map(NetOverride::Proxy).unwrap_or(NetOverride::Direct), false),
+            2 => (NetOverride::Direct, false),
+            _ => (NetOverride::Direct, true),
+        };
+        let mode_label = if prefer_mirror_now { "镜像（直连兜底）".to_string() } else { net_mode_label_from(&mode) };
+        set_net_override(mode);
+        set_prefer_mirror(prefer_mirror_now);
+
         // 0) 本机没装过（tag 为空）→ 现在查最新版本号；与下载同属网络环节，
         //    同样按 3 秒节奏重试、共用 MAX_TOOL_ATTEMPTS 的封顶。
         if tag.is_none() {
@@ -3147,8 +3175,9 @@ fn run_tool_update(
                     tag = Some(t);
                 }
                 Err(e) => {
+                    let next_mode = retry_mode_label(attempt + 1);
                     sink(&format!(
-                        "查询最新版本号未成功（第 {attempt}/{MAX_TOOL_ATTEMPTS} 次）: {e}，3 秒后自动重试…"
+                        "查询最新版本号未成功（第 {attempt}/{MAX_TOOL_ATTEMPTS} 次，网络: {mode_label}）: {e}，3 秒后切换 {next_mode} 重试…"
                     ));
                     if sleep_until_cancel(&cancel, retry_backoff(attempt)) {
                         sink("下载已取消");
@@ -3183,8 +3212,9 @@ fn run_tool_update(
                         return;
                     }
                     let wait = retry_backoff(attempt);
+                    let next_mode = retry_mode_label(attempt + 1);
                     sink(&format!(
-                        "下载失败（第 {attempt}/{MAX_TOOL_ATTEMPTS} 次）: {}，{} 秒后自动重试…",
+                        "下载失败（第 {attempt}/{MAX_TOOL_ATTEMPTS} 次，网络: {mode_label}）: {}，{} 秒后切换 {next_mode} 重试…",
                         e.msg,
                         wait.as_secs()
                     ));
@@ -4573,12 +4603,10 @@ fn strip_geom_for_frame(
             // 失败后按退避重试，**封顶 MAX_SELF_UPDATE_ATTEMPTS 次**。坏源在
             // download_chain 内已被剔除、install 校验失败（BadDownload）也会
             // 清掉续传残留换源重下；封顶后不再无限循环，收手并提示手动重试。
-            // 关键：每轮都换网络通道并重新探活——同一条死路重试 5 次没有意义。
-            //  1 = Auto（检测可用系统代理，否则直连）；
-            //  2 = Direct（强制直连，排除坏代理）；
-            //  3 = Auto（用户可能刚开了加速器）；
-            //  4 = Proxy（显式用最新探测到的代理，排除 Auto 误判）；
-            //  5 = Auto（最后再探一次）。
+            // 关键：每轮都换网络通道/源并重新探活——同一条死路重试 5 次没有意义。
+            //  1 = 代理（检测到则走代理，否则跳过到直连）；
+            //  2 = 直连（若第 1 轮已是直连则跳到镜像）；
+            //  3+ = 镜像源兜底（直连放后面）。
             let mut attempt = 1u32;
             let mut installed_new: PathBuf; // 成功装入的 .new（供完成日志）
             loop {
@@ -4588,13 +4616,19 @@ fn strip_geom_for_frame(
                     let _ = redraw_tx.try_send(());
                     return;
                 }
-                let mode = match attempt {
-                    2 => NetOverride::Direct,
-                    4 => detect_proxy_url().map(NetOverride::Proxy).unwrap_or(NetOverride::Auto),
-                    _ => NetOverride::Auto,
+                let proxy = detect_proxy_url();
+                let (mode, prefer_mirror_now) = match attempt {
+                    1 => (proxy.clone().map(NetOverride::Proxy).unwrap_or(NetOverride::Direct), false),
+                    2 if proxy.is_some() => (NetOverride::Direct, false),
+                    _ => (NetOverride::Direct, true),
                 };
-                let mode_label = net_mode_label_from(&mode);
+                let mode_label = if prefer_mirror_now {
+                    "镜像（直连兜底）".to_string()
+                } else {
+                    net_mode_label_from(&mode)
+                };
                 set_net_override(mode);
+                set_prefer_mirror(prefer_mirror_now);
                 let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel) {
                     Ok(p) => p,
                     Err(e) => {
@@ -11105,9 +11139,10 @@ mod update_tests {
             assert!(!a.name.contains(bad), "name 字段含路径分隔符 {bad:?}：{}", a.name);
         }
         assert!(a.name.ends_with(".exe") && !a.name.contains("github.com"));
-        // 候选链必须仍是可请求的完整直链（不走代理前缀）。
-        let chained = candidate_chains(&a.url);
-        assert!(chained.iter().all(|c| c.url == a.url));
+        // 候选链必须包含原始直链，且镜像链都以前缀+原始直链组成。
+        let chained = candidate_chains(&a.url, false);
+        assert!(chained.iter().any(|c| c.url == a.url), "必须保留原始直链");
+        assert!(chained.iter().all(|c| c.url.ends_with(&a.url) || c.url == a.url));
     }
 
     #[test]
@@ -11581,17 +11616,15 @@ mod update_tests {
             probes.iter().any(|p| !p.pool && p.url.starts_with("https://api.github.com/")),
             "GitHub API 直连必须是非池源（预算不能砍掉它）"
         );
-        let chains = candidate_chains("https://github.com/o/r/releases/download/v1/x.zip");
-        let first_backup = chains.iter().position(|c| !c.pool).expect("必须有非池保底链");
-        assert!(
-            chains[..first_backup].iter().all(|c| c.pool),
-            "池内链必须排在保底链前面（顺序即优先级）"
-        );
-        assert!(
-            chains.iter().all(|c| c.url.ends_with("x.zip")),
-            "候选链 URL 必须以资产直链结尾（前缀只该加在前面）\n{chains:?}"
-        );
-        assert!(chains.last().is_some(), "最后一条应是 curl 直连保底");
+        let direct_url = "https://github.com/o/r/releases/download/v1/x.zip";
+        let chains_direct = candidate_chains(direct_url, false);
+        assert_eq!(chains_direct.first().map(|c| c.pool), Some(false), "直连优先时首条必须是直链");
+        assert_eq!(chains_direct.first().map(|c| c.url.as_str()), Some(direct_url));
+        let chains_mirror = candidate_chains(direct_url, true);
+        let first_direct = chains_mirror.iter().position(|c| !c.pool).expect("必须有直连保底链");
+        assert!(chains_mirror[..first_direct].iter().all(|c| c.pool), "镜像优先时镜像必须排在直连前面");
+        assert_eq!(chains_mirror[first_direct].url, direct_url);
+        assert!(chains_mirror.iter().all(|c| c.url.ends_with("x.zip")), "候选链 URL 必须以资产直链结尾\n{chains_mirror:?}");
     }
 
     #[test]
