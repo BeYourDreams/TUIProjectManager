@@ -6828,9 +6828,16 @@ match self.config.settings.project_sort {
                             {
                                 let key_name = format!("{:?}", key);
                                 // 修饰键本身不收（只按 Ctrl/Shift/Alt 还没组成组合）。
-                                if key_name == "Ctrl" || key_name == "Shift"
-                                    || key_name == "Alt" || key_name == "Command"
-                                {
+                                // ponytail: egui 0.36 用 ControlLeft/SuperRight 等名（非 Ctrl/Command），
+                                // 旧名保留兼容；若上游再改命名需同步此名单。
+                                if matches!(
+                                    key_name.as_str(),
+                                    "Ctrl" | "Shift" | "Alt" | "Command"
+                                        | "ControlLeft" | "ControlRight"
+                                        | "ShiftLeft" | "ShiftRight"
+                                        | "AltLeft" | "AltRight"
+                                        | "SuperLeft" | "SuperRight"
+                                ) {
                                     continue;
                                 }
                                 let ctrl = modifiers.ctrl || modifiers.command;
