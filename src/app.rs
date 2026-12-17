@@ -635,19 +635,179 @@ fn curl_bin() -> &'static str {
     "curl"
 }
 
-/// 网络固定直连：忽略系统代理和各类代理环境变量。
-fn apply_net(cmd: &mut std::process::Command) {
-    cmd.arg("--noproxy").arg("*");
-    for k in [
-        "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
-        "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
-    ] {
+const PROXY_ENV_KEYS: &[&str] = &[
+    "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
+    "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
+];
+
+/// 单次网络通道选择。Auto = 每次重新探测本机可用代理；Direct = 强制直连；
+/// Proxy = 强制走指定代理。用 thread_local 是为了让一次自更新尝试里的所有
+/// curl 子进程（探查资产 → API 兜底 → 下载分片）共享同一通道，不必把参数
+/// 穿过 probe_first / download_chain 的整条调用链。
+#[derive(Clone, Debug)]
+enum NetOverride {
+    Auto,
+    Direct,
+    Proxy(String),
+}
+
+thread_local! {
+    static NET_OVERRIDE: std::cell::RefCell<NetOverride> =
+        std::cell::RefCell::new(NetOverride::Auto);
+}
+
+fn set_net_override(mode: NetOverride) {
+    NET_OVERRIDE.with(|o| *o.borrow_mut() = mode);
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // 注册表 ProxyServer 既可能是 host:port，也可能是
+    // "http=host:port;https=host:port"。
+    let pick = if s.contains('=') {
+        s.split(';')
+            .find_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                let k = k.trim().to_ascii_lowercase();
+                (k == "https" || k == "http").then(|| v.trim().to_string())
+            })
+            .or_else(|| {
+                s.split(';').next().and_then(|p| p.split_once('=').map(|(_, v)| v.trim().to_string()))
+            })
+    } else {
+        Some(s.to_string())
+    }?;
+    let pick = pick.trim();
+    if pick.is_empty() {
+        return None;
+    }
+    let url = if pick.contains("://") {
+        pick.to_string()
+    } else {
+        format!("http://{pick}")
+    };
+    Some(url)
+}
+
+fn default_proxy_port(scheme: &str) -> u16 {
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => 443,
+        "socks5" | "socks5h" | "socks4" | "socks4a" => 1080,
+        _ => 80,
+    }
+}
+
+/// 探活代理端口。死掉的本地代理（Clash/Steam++ 关了但环境变量还在）必须
+/// 立刻回退直连，否则 curl 会在每个源上白等连接超时，5 次重试全废。
+fn proxy_port_open(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let rest = rest.split('@').last().unwrap_or(rest); // 去掉 user:pass@
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.is_empty() {
+        return false;
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some(end) = inner.find(']') else { return false };
+        let host = &inner[..end];
+        let port = inner[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or_else(|| default_proxy_port(scheme));
+        (host, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, p.parse::<u16>().unwrap_or(0))
+    } else {
+        (authority, default_proxy_port(scheme))
+    };
+    if host.is_empty() || port == 0 {
+        return false;
+    }
+    let Ok(mut addrs) = (host, port).to_socket_addrs() else { return false };
+    addrs.any(|addr| std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok())
+}
+
+/// 每次调用都重新探测，不使用 OnceLock：用户可能在两次重试之间打开/关闭
+/// 加速器，缓存住第一次的结果正是「5 次重试全打同一条死路」的根因之一。
+fn detect_proxy_url() -> Option<String> {
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(v) = std::env::var(k) {
+            if let Some(u) = normalize_proxy_url(&v) {
+                if proxy_port_open(&u) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("reg");
+        cmd.args(["query", r"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"]);
+        cmd.creation_flags(0x08000000);
+        if let Ok(out) = cmd.output() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let enabled = s.lines().any(|l| l.contains("ProxyEnable") && l.trim_end().ends_with("0x1"));
+            if enabled {
+                if let Some(line) = s.lines().find(|l| l.contains("ProxyServer")) {
+                    let val = line.split_whitespace().last().unwrap_or("");
+                    if let Some(u) = normalize_proxy_url(val) {
+                        if proxy_port_open(&u) {
+                            return Some(u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn active_proxy_url() -> Option<String> {
+    NET_OVERRIDE.with(|o| match &*o.borrow() {
+        NetOverride::Direct => None,
+        NetOverride::Proxy(u) => Some(u.clone()),
+        NetOverride::Auto => detect_proxy_url(),
+    })
+}
+
+fn net_mode_label_from(mode: &NetOverride) -> String {
+    match mode {
+        NetOverride::Direct => "直连".to_string(),
+        NetOverride::Proxy(u) => format!("代理 {u}"),
+        NetOverride::Auto => match detect_proxy_url() {
+            Some(u) => format!("自动（代理 {u}）"),
+            None => "自动（直连）".to_string(),
+        },
+    }
+}
+
+fn clear_proxy_env(cmd: &mut std::process::Command) {
+    for k in PROXY_ENV_KEYS {
         cmd.env_remove(k);
     }
 }
 
+/// 给 curl 设置本次网络通道，返回是否走了代理。
+/// 无论哪种模式都清掉代理环境变量 + 依赖调用方的 -q（忽略 .curlrc），
+/// 避免残留代理端口或 no_proxy 规则偷偷改写这次的选择。
+fn apply_net(cmd: &mut std::process::Command) -> bool {
+    clear_proxy_env(cmd);
+    if let Some(proxy) = active_proxy_url() {
+        cmd.arg("--proxy").arg(proxy);
+        true
+    } else {
+        cmd.arg("--noproxy").arg("*");
+        false
+    }
+}
+
 /// 用 curl 请求 URL 并把响应体取回内存（自更新与工具资产表探查共用）。
-/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络固定直连。
+/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络
+/// 通道由 `apply_net()` 按当前 NetOverride（自动/直连/强制代理）决定。
 fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, String> {
     let mut cmd = std::process::Command::new(curl_bin());
     let ct = connect_timeout.to_string();
@@ -672,7 +832,8 @@ fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, S
 }
 
 /// GitHub HTML 302：只取重定向 URL（`-w %{redirect_url}`）原样返回，
-/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。同样 -q、固定直连。
+/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。同样 -q，网络通道由
+/// `apply_net()` 按当前 NetOverride 决定。
 fn fetch_tag_html(url: &str, connect_timeout: u64, max_time: u64) -> Result<String, String> {
     let mut cmd = std::process::Command::new(curl_bin());
     let ct = connect_timeout.to_string();
@@ -708,9 +869,10 @@ fn ps_run(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("powershell");
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    // 清掉残留 env 代理，避免死代理卡住。
-    for k in ["http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"] {
-        cmd.env_remove(k);
+    // PowerShell/WinHTTP 自己吃系统代理；只在本次明确强制直连时清掉残留
+    // env 代理，避免死代理端口卡住。
+    if active_proxy_url().is_none() {
+        clear_proxy_env(&mut cmd);
     }
     let out = cmd
         .args(["-NoProfile", "-NonInteractive", "-Command"])
@@ -1942,6 +2104,17 @@ const MAX_SELF_UPDATE_ATTEMPTS: u32 = 5;
 fn retry_backoff(attempt: u32) -> std::time::Duration {
     let secs = 3u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
     std::time::Duration::from_secs(secs.min(30))
+}
+
+/// 下一次重试将采用的网络通道文案（与实际 set_net_override 的分支保持一致）。
+fn retry_mode_label(attempt: u32) -> String {
+    match attempt {
+        2 => "直连".to_string(),
+        4 => detect_proxy_url()
+            .map(|u| format!("代理 {u}"))
+            .unwrap_or_else(|| "自动（直连）".to_string()),
+        _ => "自动".to_string(),
+    }
 }
 
 /// 可中断的等待：`cancel` 一置位立刻返回（分片 100ms 睡，不做满全程）。
@@ -4400,6 +4573,12 @@ fn strip_geom_for_frame(
             // 失败后按退避重试，**封顶 MAX_SELF_UPDATE_ATTEMPTS 次**。坏源在
             // download_chain 内已被剔除、install 校验失败（BadDownload）也会
             // 清掉续传残留换源重下；封顶后不再无限循环，收手并提示手动重试。
+            // 关键：每轮都换网络通道并重新探活——同一条死路重试 5 次没有意义。
+            //  1 = Auto（检测可用系统代理，否则直连）；
+            //  2 = Direct（强制直连，排除坏代理）；
+            //  3 = Auto（用户可能刚开了加速器）；
+            //  4 = Proxy（显式用最新探测到的代理，排除 Auto 误判）；
+            //  5 = Auto（最后再探一次）。
             let mut attempt = 1u32;
             let mut installed_new: PathBuf; // 成功装入的 .new（供完成日志）
             loop {
@@ -4409,13 +4588,20 @@ fn strip_geom_for_frame(
                     let _ = redraw_tx.try_send(());
                     return;
                 }
+                let mode = match attempt {
+                    2 => NetOverride::Direct,
+                    4 => detect_proxy_url().map(NetOverride::Proxy).unwrap_or(NetOverride::Auto),
+                    _ => NetOverride::Auto,
+                };
+                let mode_label = net_mode_label_from(&mode);
+                set_net_override(mode);
                 let new_path = match download_update(&tag, &exe_path, ptx.clone(), &cancel) {
                     Ok(p) => p,
                     Err(e) => {
                         if attempt >= MAX_SELF_UPDATE_ATTEMPTS {
                             let _ = status_tx.send((
                                 format!(
-                                    "已停止自动重试：连续 {MAX_SELF_UPDATE_ATTEMPTS} 次下载失败（最后一次: {e}）；请检查网络后手动点「⬇ 下载」重试"
+                                    "已停止自动重试：连续 {MAX_SELF_UPDATE_ATTEMPTS} 次下载失败（网络: {mode_label}，最后一次: {e}）；请检查网络后手动点「⬇ 下载」重试"
                                 ),
                                 None,
                             ));
@@ -4423,9 +4609,10 @@ fn strip_geom_for_frame(
                             return;
                         }
                         let wait = retry_backoff(attempt);
+                        let next_mode = retry_mode_label(attempt + 1);
                         let _ = status_tx.send((
                             format!(
-                                "下载失败（第 {attempt}/{MAX_SELF_UPDATE_ATTEMPTS} 次）: {e}，{} 秒后自动重试…",
+                                "下载失败（第 {attempt}/{MAX_SELF_UPDATE_ATTEMPTS} 次，网络: {mode_label}）: {e}，{} 秒后切换 {next_mode} 重试…",
                                 wait.as_secs()
                             ),
                             None,
@@ -10767,6 +10954,7 @@ mod vscode_tests {
 mod update_tests {
     use super::{
         apply_net, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
+        proxy_port_open, set_net_override, NetOverride,
         extract_zip, fetch_release_assets, fetch_release_list, find_exe_in_stage,
         is_plausible_tag, parse_release_list, parse_tag, download_tool_archive,
         parse_version_token, pick_release_tag_with_assets, pick_tool_assets, purge_other_shards,
@@ -10860,16 +11048,43 @@ mod update_tests {
     }
 
     #[test]
-    fn downloads_use_fixed_direct_connection() {
+    fn downloads_use_requested_net_mode() {
+        // 强制直连：--noproxy *，且代理环境变量被清掉。
+        set_net_override(NetOverride::Direct);
         let mut c = std::process::Command::new("curl");
-        apply_net(&mut c);
+        assert!(!apply_net(&mut c));
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let i = args.iter().position(|a| a == "--noproxy").expect("固定直连必须带 --noproxy");
+        let i = args.iter().position(|a| a == "--noproxy").expect("强制直连必须带 --noproxy");
         assert_eq!(args.get(i + 1).map(String::as_str), Some("*"));
         assert!(!args.iter().any(|a| a == "--proxy"));
         for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
             assert!(c.get_envs().all(|(key, val)| key != k || val.is_none()), "{k} 必须被清除");
         }
+
+        // 强制代理：--proxy 指向指定地址，代理环境变量同样被清掉。
+        set_net_override(NetOverride::Proxy("http://127.0.0.1:7890".to_string()));
+        let mut c = std::process::Command::new("curl");
+        assert!(apply_net(&mut c));
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--proxy").expect("强制代理必须带 --proxy");
+        assert_eq!(args.get(i + 1).map(String::as_str), Some("http://127.0.0.1:7890"));
+        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert!(c.get_envs().all(|(key, val)| key != k || val.is_none()), "{k} 必须被清除");
+        }
+        set_net_override(NetOverride::Auto);
+    }
+
+    #[test]
+    fn proxy_port_open_parses_common_forms() {
+        // 只验证解析规则：写一个临时本地 TCP listener，确认带 userinfo 的 URL
+        // 也能取到真正的 host/port。端口 0 与畸形 URL 必须判死。
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://user:pass@127.0.0.1:{port}");
+        assert!(proxy_port_open(&url), "解析 userinfo 失败: {url}");
+        assert!(!proxy_port_open("http://127.0.0.1:0"));
+        assert!(!proxy_port_open("garbage://"));
     }
 
     #[test]
