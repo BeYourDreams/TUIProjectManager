@@ -14,6 +14,7 @@ use eframe::egui;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use portable_pty::PtySize;
 
+use crate::config::KeyCombo;
 use crate::session::{CellSnap, Session, SessionListener, TermCommand, try_wlock};
 use crate::session::TermSnapshot;
 use crate::term_gl::{CellQuad, GlyphAtlas, TermGpu};
@@ -941,6 +942,7 @@ pub fn show_terminal(
     term_focused: &mut bool,
     wheel: &Wheel,
     gpu_accel: bool,
+    blocked_keys: &[KeyCombo],
 ) {
     let perf = perf_on();
     let perf_t0 = std::time::Instant::now();
@@ -1542,6 +1544,17 @@ if paste_file_paths(sess, &files, status) {
                         let ctrl = modifiers.ctrl || modifiers.command;
                         let alt = modifiers.alt;
                         let shift = modifiers.shift;
+
+                        // 快捷键拦截：命中的组合**不写进 PTY**（Ctrl+C 仍走下面的
+                        // Event::Copy 做选区复制；Ctrl+D 等组合被吞掉，防 pi 强关终端）。
+                        // 按键用 Debug 名比对，与设置页录入时一致。
+                        let key_name = format!("{:?}", key);
+                        if blocked_keys
+                            .iter()
+                            .any(|c| c.matches(&key_name, ctrl, alt, shift))
+                        {
+                            continue;
+                        }
 
                         // Ctrl+C 永不发送给终端（0x03 SIGINT）：egui 会以 Event::Copy
                         // 形式另行送达做选区复制，这里明确拦截，防止任何路径把 0x03

@@ -126,6 +126,45 @@ pub fn tui_command_key(cmd: &str) -> String {
     stem.trim().to_lowercase()
 }
 
+/// 一个终端按键组合（用于「快捷键拦截」设置）。
+///
+/// `key` 存的是 `egui::Key` 的 Debug 名（如 `"C"` / `"D"` / `"Enter"`），
+/// 匹配时同样用 `format!("{:?}", key)` 比对，避免把 egui 枚举绑进配置文件。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeyCombo {
+    pub key: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl KeyCombo {
+    /// 与一组（已归一化的）修饰键 + 按键 Debug 名做**精确**比对：
+    /// 修饰键多一个/少一个都不算命中，避免 `Ctrl+D` 把 `Ctrl+Shift+D` 也吞掉。
+    pub fn matches(&self, key_debug: &str, ctrl: bool, alt: bool, shift: bool) -> bool {
+        self.key == key_debug && self.ctrl == ctrl && self.alt == alt && self.shift == shift
+    }
+
+    /// 人类可读写法：`Ctrl+D` / `Ctrl+Shift+Enter`。
+    pub fn display(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl { s.push_str("Ctrl+"); }
+        if self.alt { s.push_str("Alt+"); }
+        if self.shift { s.push_str("Shift+"); }
+        s.push_str(&self.key);
+        s
+    }
+}
+
+/// 默认拦截的终端快捷键：`Ctrl+C`（复制选区，永不发 0x03）与 `Ctrl+D`
+/// （pi 里会强关终端 / shell 里是 EOF，误触代价太高）。
+fn default_blocked_keys() -> Vec<KeyCombo> {
+    vec![
+        KeyCombo { key: "C".to_string(), ctrl: true, alt: false, shift: false },
+        KeyCombo { key: "D".to_string(), ctrl: true, alt: false, shift: false },
+    ]
+}
+
 /// 程序设置。
 ///
 /// 注意：这里**不能** derive Eq —— \`settings_win_pos\` 是 f32 坐标（设置窗口
@@ -178,6 +217,10 @@ pub struct Settings {
     #[serde(default)]
     pub gpu_accel: bool,
 
+    /// 终端快捷键拦截列表：命中的按键组合**不会**写进 PTY（pi 里 Ctrl+D 会强关
+    /// 终端，默认拦掉）。可在设置页「⌨️ 快捷键拦截」里录入/删除，精确匹配修饰键。
+    #[serde(default = "default_blocked_keys")]
+    pub blocked_keys: Vec<KeyCombo>,
     /// 设置窗口（右下角「⚙ 设置」弹层）左上角位置（窗口坐标，左上角原点）。
     ///
     /// None = 从没拖过：每帧按「右下角」现算（窗口缩放/最大化时自动跟着走）。
@@ -222,6 +265,7 @@ impl Default for Settings {
 
             done_quiet_ms: default_done_quiet_ms(),
             gpu_accel: false,
+            blocked_keys: default_blocked_keys(),
             settings_win_pos: None,
         }
     }
@@ -957,6 +1001,28 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         assert!(old.notify_toast && old.notify_flash);
     }
 
+
+    /// 默认拦截 Ctrl+C / Ctrl+D：老配置没这个字段时也必须有（pi 里 Ctrl+D 会强关终端）。
+    #[test]
+    fn blocked_keys_default_and_round_trip() {
+        use super::KeyCombo;
+
+        let d = Settings::default();
+        assert_eq!(d.blocked_keys.len(), 2);
+        assert!(d.blocked_keys.iter().any(|c| c.key == "C" && c.ctrl && !c.alt && !c.shift));
+        assert!(d.blocked_keys.iter().any(|c| c.key == "D" && c.ctrl && !c.alt && !c.shift));
+
+        // 老配置（缺字段）反序列化走 serde default → 同样拿到默认两项。
+        let old: Settings = serde_json::from_str(r#"{"dark_mode": true}"#).unwrap();
+        assert_eq!(old.blocked_keys.len(), 2);
+
+        // display / matches
+        let combo = KeyCombo { key: "Enter".into(), ctrl: true, alt: false, shift: true };
+        assert_eq!(combo.display(), "Ctrl+Shift+Enter");
+        assert!(combo.matches("Enter", true, false, true));
+        assert!(!combo.matches("Enter", true, false, false)); // 少 Shift
+        assert!(!combo.matches("Enter", true, true, true));   // 多 Alt
+    }
 
     /// GPU 字形加速默认关：老配置没这字段时也必须关（正是要省内存那批用户）。
     #[test]

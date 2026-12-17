@@ -1966,11 +1966,12 @@ fn sleep_until_cancel(
 /// 设置页折叠分区的 id（`settings_section` 的 `id_salt`）。列在这里是因为
 /// 它们是**互斥**的：`open_settings_sec` 里只放得下一块，`settings_section` 每帧
 /// 按它强制各块的开合，所以必须能拿到全量 id（见 `App::settings_section`）。顺序
-/// 不影响行为，只是列出「设置」页的三大块。
-const SETTINGS_SEC_IDS: [&str; 3] = [
+/// 不影响行为，只是列出「设置」页的四大块。
+const SETTINGS_SEC_IDS: [&str; 4] = [
     "settings_sec_cmds",
     "settings_sec_tool_dirs",
     "settings_sec_providers",
+    "settings_sec_keys",
 ];
 
 
@@ -3197,6 +3198,8 @@ pub struct ClientApp {
     /// 「判完成延迟」数字输入框的编辑缓冲：编辑期以它为准（每帧从配置重建会把
     /// 刚敲的字冲掉），失焦后回填配置里的夹紧值。
     done_quiet_edit: String,
+    /// 「快捷键拦截」正在录入新组合（true = 录制中，等待用户按键）。
+    key_recording: bool,
     /// 编辑命令时的索引和缓冲区（Some(i) = 内联编辑第 i 行）。
     pub settings_edit_idx: Option<usize>,
     pub settings_edit_buffer: String,
@@ -3927,6 +3930,7 @@ impl ClientApp {
             settings_commands,
             settings_new_command: String::new(),
             done_quiet_edit: String::new(),
+            key_recording: false,
             settings_edit_idx: None,
             settings_edit_buffer: String::new(),
             settings_tool_dirs,
@@ -6562,6 +6566,7 @@ match self.config.settings.project_sort {
         self.commands_section_ui(ui);
         self.tool_dirs_section_ui(ui);
         self.providers_section_ui(ui);
+        self.keyboard_section_ui(ui);
         ui.add_space(12.0);
         self.notify_section_ui(ui);
         ui.separator();
@@ -6582,6 +6587,113 @@ match self.config.settings.project_sort {
         ui.label(RichText::new(format!("配置文件: {}", self.config_path.display())).weak());
     }
 
+
+    /// 设置页「⌨️ 快捷键拦截」区：列出当前被拦截的按键组合，可删除、可录制新增。
+    /// 命中的组合不会写进 PTY（Ctrl+C 例外：它走 Event::Copy 做选区复制）。
+    /// 录制走 egui 事件流：点「录制」后等待下一个按键（带修饰键），记下它的
+    /// Debug 名与修饰键状态。
+    fn keyboard_section_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::config::KeyCombo;
+
+        // 与其他设置块一致的手风琴：展开放正文，互斥由 open_settings_sec 统一管。
+        let id = "settings_sec_keys";
+        let force_open = self.open_settings_sec == Some(id);
+        let want = Self::settings_section(ui, id, force_open, "⌨️ 快捷键拦截".to_string(), |ui| {
+            ui.label(
+                RichText::new(
+                    "命中的按键组合不会写进终端（PTY）。例如 Ctrl+D 在 pi 里会强关终端，默认已拦截 Ctrl+C / Ctrl+D。精确匹配：多一个或少一个修饰键都不算命中。",
+                )
+                .weak()
+                .small(),
+            );
+
+            // 录制按钮：点一下进入录制态，下一次按键事件即录入。
+            // 本帧刚点下按钮时跳过捕获：否则用 Space/Enter 激活按钮的那一下
+            // 会被当成"用户录的快捷键"记进去。
+            let just_started = {
+                let label = if self.key_recording { "⏹ 取消录制" } else { "＋ 录制快捷键" };
+                let clicked = ui.button(label).clicked();
+                if clicked {
+                    self.key_recording = !self.key_recording;
+                    ui.ctx().request_repaint();
+                }
+                clicked && self.key_recording
+            };
+            if self.key_recording {
+                ui.label(
+                    RichText::new("请按下要拦截的组合键（如 Ctrl+D）…")
+                        .color(ui.visuals().warn_fg_color)
+                        .small(),
+                );
+                // 录制：从本帧事件里找第一个 Key pressed，且带至少一个修饰键。
+                // 纯字母（无修饰）不收：那会让正常打字全被吞掉。
+                // 修饰键本身（Ctrl/Shift/Alt/Command）也不收：它只是组合的前半截。
+                let mut captured: Option<KeyCombo> = None;
+                if !just_started {
+                    ui.input(|i| {
+                        for ev in &i.events {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } = ev
+                            {
+                                let key_name = format!("{:?}", key);
+                                // 修饰键本身不收（只按 Ctrl/Shift/Alt 还没组成组合）。
+                                if key_name == "Ctrl" || key_name == "Shift"
+                                    || key_name == "Alt" || key_name == "Command"
+                                {
+                                    continue;
+                                }
+                                let ctrl = modifiers.ctrl || modifiers.command;
+                                let alt = modifiers.alt;
+                                let shift = modifiers.shift;
+                                if ctrl || alt || shift {
+                                    captured = Some(KeyCombo {
+                                        key: key_name,
+                                        ctrl,
+                                        alt,
+                                        shift,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(combo) = captured {
+                    self.key_recording = false;
+                    let name = combo.display();
+                    if !self.config.settings.blocked_keys.contains(&combo) {
+                        self.config.settings.blocked_keys.push(combo);
+                        self.save_config(format!("已添加拦截快捷键：{name}"));
+                    } else {
+                        self.status = Some(format!("快捷键 {name} 已在拦截列表中"));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+
+            // 列出所有已拦截组合，每行一个删除按钮。
+            let mut remove_idx: Option<usize> = None;
+            for (idx, combo) in self.config.settings.blocked_keys.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}. {}", idx + 1, combo.display()));
+                    if ui.small_button("❌").on_hover_text("不再拦截此组合").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                let combo = self.config.settings.blocked_keys.remove(idx);
+                self.save_config(format!("已移除拦截快捷键：{}", combo.display()));
+            }
+        });
+        if let Some(want_open) = want {
+            self.note_settings_sec_clicked(ui, id, want_open);
+        }
+    }
 
     fn render_section_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("🖥️ 渲染").strong());
@@ -9363,6 +9475,7 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                                 &mut term_focused_eff,
                                 wheel,
                                 gpu_accel,
+                                &self.config.settings.blocked_keys,
                             );
                         }),
                     ) {
@@ -10561,6 +10674,7 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             settings_commands: Vec::new(),
             settings_new_command: String::new(),
             done_quiet_edit: String::new(),
+            key_recording: false,
             settings_edit_idx: None,
             settings_edit_buffer: String::new(),
             settings_tool_dirs: Vec::new(),
