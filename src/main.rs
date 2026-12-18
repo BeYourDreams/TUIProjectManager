@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod net;
 mod session;
 mod term_gl;
 mod terminal;

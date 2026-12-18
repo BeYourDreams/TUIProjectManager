@@ -18,7 +18,12 @@ rfd = "0.15"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 serde_yaml = "0.9"
-epaint_default_fonts = "0.36.1" # 内嵌 HACK 作为基础字体（替代 egui default_fonts，无 emoji，省 ~15MB）
+# 进程内 HTTP 客户端：替代外部 curl 子进程做版本探查与更新下载。
+# native-tls 在 Windows 走 Schannel/系统证书库（企业代理自签 CA 可用）；
+# 不启 default-features 避免拉 rustls+aws-lc（证书库在 net.rs 里显式设为
+# 平台验证器，不绑 ureq 自带的 webpki-roots）。
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
+epaint_default_fonts = "0.36.1"
 
 [build-dependencies]
 winres = "0.1"

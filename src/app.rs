@@ -612,25 +612,6 @@ fn forced_contrast_color(fg: Color32, bg: Color32) -> Color32 {
 #[allow(unused_variables)]
 fn log_update(_msg: &str) {}
 
-/// 取 curl 可执行文件：Windows 钉死系统版（C:\Windows\System32\curl.exe）。
-/// PATH 里常见的 MSYS2/mingw 版 curl 依赖运行时 DLL，由 GUI 进程裸 spawn 时
-/// 启动即崩（ACCESS_VIOLATION，rc=0xC0000005，本机实测）→ 所有 curl 源集体
-/// 失败、检查更新/下载"链接都访问不上"。System32 版静态依赖 Schannel，任意
-/// 机器可控；精简系统无此文件时回退 PATH 查找。非 Windows 直接用 curl。
-#[cfg(windows)]
-fn curl_bin() -> &'static str {
-    const SYS_CURL: &str = "C:\\Windows\\System32\\curl.exe";
-    if std::path::Path::new(SYS_CURL).exists() {
-        SYS_CURL
-    } else {
-        "curl"
-    }
-}
-#[cfg(not(windows))]
-fn curl_bin() -> &'static str {
-    "curl"
-}
-
 const PROXY_ENV_KEYS: &[&str] = &[
     "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "HTTP_PROXY",
     "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY",
@@ -796,74 +777,26 @@ fn clear_proxy_env(cmd: &mut std::process::Command) {
     }
 }
 
-/// 给 curl 设置本次网络通道，返回是否走了代理。
-/// 无论哪种模式都清掉代理环境变量 + 依赖调用方的 -q（忽略 .curlrc），
-/// 避免残留代理端口或 no_proxy 规则偷偷改写这次的选择。
-fn apply_net(cmd: &mut std::process::Command) -> bool {
-    clear_proxy_env(cmd);
-    if let Some(proxy) = active_proxy_url() {
-        cmd.arg("--proxy").arg(proxy);
-        true
-    } else {
-        cmd.arg("--noproxy").arg("*");
-        false
-    }
+
+/// 与 `apply_net()` 的分支保持一致：Direct → None，Proxy → Some，Auto → 现场探活。
+fn current_proxy() -> Option<String> {
+    active_proxy_url()
 }
 
-/// 用 curl 请求 URL 并把响应体取回内存（自更新与工具资产表探查共用）。
-/// 通用性说明：`-q` 让 curl 完全不读 ~/.curlrc（防残留代理端口污染）；网络
-/// 通道由 `apply_net()` 按当前 NetOverride（自动/直连/强制代理）决定。
+/// 用进程内 HTTP 客户端请求 URL 并把响应体取回内存（自更新与工具资产表探查共用）。
+/// 网络通道由 `current_proxy()` 按当前 NetOverride（自动/直连/强制代理）决定。
 fn curl_get(url: &str, connect_timeout: u64, max_time: u64) -> Result<Vec<u8>, String> {
-    let mut cmd = std::process::Command::new(curl_bin());
-    let ct = connect_timeout.to_string();
-    let mt = max_time.to_string();
-    cmd.args([
-        // -q 忽略 .curlrc / _curlrc，防用户机器上的残留代理端口
-        "-q", "-s", "-f", "-L", "--connect-timeout", &ct, "--max-time", &mt, "--ssl-no-revoke",
-        "-H", "User-Agent: TUIProjectManager",
-    ]);
-    apply_net(&mut cmd);
-    cmd.arg(url);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output().map_err(|e| format!("启动 curl 失败: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("HTTP {}", output.status.code().unwrap_or(0)));
-    }
-    Ok(output.stdout)
+    let proxy = current_proxy();
+    let (body, _) = crate::net::get_bytes(url, proxy.as_deref(), connect_timeout, max_time)?;
+    Ok(body)
 }
 
-/// GitHub HTML 302：只取重定向 URL（`-w %{redirect_url}`）原样返回，
-/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。同样 -q，网络通道由
-/// `apply_net()` 按当前 NetOverride 决定。
+/// GitHub HTML 302：用进程内 HEAD 跟随重定向，返回最终 URL，
+/// 从里面挖 /releases/tag/<tag> 的活儿交给 parse_tag。
+/// 网络通道由 `current_proxy()` 按当前 NetOverride 决定。
 fn fetch_tag_html(url: &str, connect_timeout: u64, max_time: u64) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(curl_bin());
-    let ct = connect_timeout.to_string();
-    let mt = max_time.to_string();
-    cmd.args([
-        "-q", "-s", "-f",
-        "-o", "NUL", // 丢弃响应体，只要重定向头
-        "-w", "%{redirect_url}",
-        "--connect-timeout", &ct, "--max-time", &mt, "--ssl-no-revoke",
-        "-H", "User-Agent: TUIProjectManager",
-    ]);
-    apply_net(&mut cmd);
-    cmd.arg(url);
-    // GUI 程序 spawn 控制台程序（curl.exe）会闪一个黑窗口：
-    // CREATE_NO_WINDOW 让子进程不分配控制台，彻底消除。
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let o = cmd.output().map_err(|e| format!("启动 curl 失败: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("HTTP {}", o.status.code().unwrap_or(0)));
-    }
-    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    let proxy = current_proxy();
+    crate::net::redirect_url(url, proxy.as_deref(), connect_timeout, max_time)
 }
 
 /// 跑一段 PowerShell 并把 stdout 取回（redirect 时 PS 输出编码默认 GBK，ASCII
@@ -1241,21 +1174,13 @@ fn download_update(
         let api_url = format!(
             "https://api.github.com/repos/BeYourDreams/TUIProjectManager/releases/tags/{tag}"
         );
-        let mut api_cmd = std::process::Command::new(curl_bin());
-        api_cmd.args([
-            "-q", "-s", "-f", "--connect-timeout", "8", "--ssl-no-revoke",
-            "-H", "User-Agent: TUIProjectManager",
-        ]);
-        apply_net(&mut api_cmd);
-        api_cmd.arg(&api_url);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            api_cmd.creation_flags(0x08000000);
-        }
-        match api_cmd.output() {
-            Ok(o) if o.status.success() => {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+        let api_result = {
+            let proxy = current_proxy();
+            crate::net::get_bytes(&api_url, proxy.as_deref(), 8, 30)
+        };
+        match api_result {
+            Ok((body, _)) => {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
                     for a in v["assets"].as_array().into_iter().flatten() {
                         let Some(name) = a["name"].as_str() else { continue };
                         if !name.ends_with(".exe") {
@@ -1275,22 +1200,9 @@ fn download_update(
                     log_update("下载 源① API 成功但无 exe 资产");
                 }
             }
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                let stderr = stderr.trim();
-                api_err = Some(if stderr.is_empty() {
-                    format!("GitHub API 请求失败（HTTP {}）", o.status.code().unwrap_or(0))
-                } else {
-                    format!("GitHub API 请求失败：{stderr}")
-                });
-                log_update(&format!(
-                    "下载 源① API HTTP {}：{stderr}",
-                    o.status.code().unwrap_or(0)
-                ));
-            }
             Err(e) => {
-                log_update(&format!("下载 源① API: 启动 curl 失败: {e}"));
-                api_err = Some(format!("启动 curl 失败: {e}"));
+                log_update(&format!("下载 源① API 失败: {e}"));
+                api_err = Some(format!("GitHub API 请求失败: {e}"));
             }
         }
     }
@@ -1408,6 +1320,9 @@ fn purge_other_shards(dest_dir: &Path, asset_name: &str, fp: &str) -> usize {
             if cleanup_file(p) {
                 n += 1;
             }
+            // 同步清掉 .fp sidecar，否则换批次后残留指纹会误判续传合法性。
+            let fp_sidecar = format!("{p}.fp");
+            let _ = cleanup_file(&fp_sidecar);
         }
     }
     if n > 0 {
@@ -1477,10 +1392,9 @@ const DL_POOL_BUDGET: u64 = 20;
 ///    不让它把整轮的时间都占了（独占带宽时正常镜像远在这个地板之上）；
 ///  - 字节数对账 + validate（自更新 = looks_like_exe，pi/opencode =
 ///    looks_like_zip）：错误页 / 截断文件永不胜出，坏分片当场删掉；
-///  - 失败/取消**保留**分片，下次同一条链 `-C -` 续传；fp 带 tag + 资产名，
-///    绝不跨版本串包；
-///  - 换链时进度会回到新链的起点（分片按链隔离的必然结果），这是如实反映
-///    当前这条链下了多少，不是卡死。
+///  - 失败/取消**保留**分片，下次续传；fp 带 tag + 资产名，绝不跨版本串包；
+///  - 所有链共享同一个分片（进程内 HTTP 版）：换镜像不再回零，靠 `.fp`
+///    sidecar 记录的 ETag/Last-Modified 保证只有同一份资源才续传。
 ///
 /// 返回 Ok(下载文件路径) 或 Err(所有候选链失败的聚合)。
 fn download_chain(
@@ -1513,38 +1427,15 @@ fn download_chain(
             skipped += 1;
             continue;
         }
-        let tmp = dest_dir.join(format!("{asset_name}.{fp}.c{i}.new"));
+        // 所有候选链共享同一分片：镜像 A 下到一半挂了，镜像 B 接着下，
+        // 不再每条链各存一份 c{i}.new、换链回零。安全由 .fp sidecar 保证。
+        let tmp = dest_path.clone();
         let ct = if ch.pool {
             POOL_CONNECT_TIMEOUT
         } else {
             BACKUP_CONNECT_TIMEOUT
         };
-        let mut cmd = std::process::Command::new(curl_bin());
-        cmd.args([
-            "-q", "-L", "-f", "--ssl-no-revoke",
-            // 挡连接挂死：镜像 5s，直链保底 8s。
-            "--connect-timeout", ct,
-            // 传输停滞判死：持续 <4KB/s 达 8s 中止本候选，轮到下一条链。
-            "--speed-limit", "4096", "--speed-time", "8",
-            "-H", "User-Agent: TUIProjectManager",
-            "-o", tmp.to_str().unwrap_or("update.exe.new"),
-        ]);
-        apply_net(&mut cmd);
-        let have = file_len(&tmp);
-        if have > 0 {
-            if total > 0 && have >= total {
-                log_update(&format!("分片 {have} ≥ 总数 {total}，丢弃后重下"));
-                let _ = cleanup_file(tmp.to_str().unwrap_or(""));
-            } else {
-                cmd.arg("-C").arg("-");
-            }
-        }
-        cmd.arg(&ch.url);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW，不闪黑窗
-        }
+        let ct_secs: u64 = ct.parse().unwrap_or(if ch.pool { 5 } else { 8 });
         let kind = if ch.pool { "镜像" } else { "直连" };
         let before = file_len(&tmp);
         log_update(&format!(
@@ -1552,47 +1443,35 @@ fn download_chain(
             start.elapsed().as_secs_f64(),
             ch.url
         ));
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        let proxy = current_proxy();
+        let dl_cancel = cancel.clone();
+        let tx = progress_tx.clone();
+        let result = crate::net::download_to(
+            &ch.url,
+            proxy.as_deref(),
+            ct_secs,
+            // 总超时给足：30MB 的 exe / 60MB 的 zip 在慢链上也要下得完；
+            // 停滞链靠 ureq per-read 超时 + 取消检查收手。
+            600,
+            &tmp,
+            total,
+            &dl_cancel,
+            move |done| {
+                let _ = tx.send((done, total));
+            },
+        );
+        let got = file_len(&tmp);
+        match result {
+            Ok(_) => {}
+            Err(e) if e == "下载已取消" => return Err(e),
             Err(e) => {
-                errs.push(format!("{}: 启动下载失败 {e}", ch.url));
+                errs.push(format!("{kind}失败（{e}，已下 {got} 字节）: {}", ch.url));
                 continue;
             }
-        };
-        // 轮询到本链结束：退出码里才有成功/失败的真相。进度 = 本链分片当前大小。
-        let status = loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                return Err("下载已取消".to_string());
-            }
-            let _ = progress_tx.send((file_len(&tmp), total));
-            match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-                Err(e) => {
-                    let _ = child.kill();
-                    errs.push(format!("{}: 等待下载进程失败 {e}", ch.url));
-                    break None;
-                }
-            }
-        };
-        let Some(st) = status else { continue };
+        }
         // 本链确实推了字节 → 干等预算重新计时（链路是通的，别急着换链）。
-        let got = file_len(&tmp);
         if got > before {
             dry_since = Instant::now();
-        }
-        if !st.success() {
-            // 失败（HTTP 非零、429 限流、停滞判死）→ 记错误，分片保留供续传。
-            let code = st
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "信号终止".to_string());
-            errs.push(format!(
-                "{kind}失败（{code}，已下 {got} 字节）: {}",
-                ch.url
-            ));
-            continue;
         }
         // 字节数对账：已知总字节数时，产物必须分毫不差。少 = 截断，
         // 多 = 续传时服务器没认 Range（把整个包又追加了一遍）——两种
@@ -1617,23 +1496,9 @@ fn download_chain(
             ));
             continue;
         }
-        // promote：rename 被杀软/Defender 短持有（os error 5）时退避重试。
-        let mut wait_ms = 300u64;
-        loop {
-            match std::fs::rename(&tmp, &dest_path) {
-                Ok(()) => break,
-                Err(e) => {
-                    log_update(&format!("下载 promote rename 失败: {e}"));
-                    if wait_ms > 4000 {
-                        let _ = std::fs::copy(&tmp, &dest_path);
-                        let _ = std::fs::remove_file(&tmp);
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                    wait_ms = (wait_ms * 2).min(4000);
-                }
-            }
-        }
+        // 分片本来就在 dest_path（跨链共享），没有 promote rename 的必要；
+        // 只需删掉 .fp sidecar，标记这份产物已完成。
+        let _ = std::fs::remove_file(format!("{}.fp", dest_path.to_string_lossy()));
         let final_size = file_len(&dest_path);
         let _ = progress_tx.send((final_size, total));
         return Ok(dest_path.to_string_lossy().into_owned());
@@ -4829,10 +4694,15 @@ fn strip_geom_for_frame(
     /// Windows 下不用 `Command::new("explorer").spawn()`：GUI 子系统的进程若
     /// 标准句柄处于异常状态（被关闭 / 指向已失效的管道），CreateProcess 继承
     /// 句柄时会直接失败并报 `句柄无效 (os error 6)`，哪怕目录本身完全正常。
-    /// ShellExecuteEx 由 shell 负责打开目录，不继承这些句柄，规避该问题。
+    /// ShellExecuteExW 由 shell 负责打开目录，不继承这些句柄，规避该问题。
+    ///
+    /// 注意 SHELLEXECUTEINFOW 的字段顺序必须和 Win32 完全一致；此前旧结构把
+    /// lpFile/lpParameters/lpDirectory 排错、且漏了 hKeyClass，等价于把 show=1
+    /// 当指针传给 shell，仍可能随机失败。这里按官方定义逐字段对齐。
     fn open_explorer(&mut self, dir: impl AsRef<Path>) {
         #[cfg(windows)]
         {
+            use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
 
             #[repr(C)]
@@ -4841,45 +4711,106 @@ fn strip_geom_for_frame(
                 mask: u32,
                 hwnd: isize,
                 verb: *const u16,
+                file: *const u16,
                 params: *const u16,
-                dir: *const u16,
+                directory: *const u16,
                 show: i32,
                 inst_app: isize,
-                file: *const u16,
                 id_list: isize,
                 class_name: *const u16,
-                hot_key: isize,
-                h_monitor: isize,
-                h_process: isize,
+                key_class: isize,
+                hot_key: u32,
+                icon_or_monitor: isize,
+                process: isize,
             }
             const SEE_MASK_NOASYNC: u32 = 0x100;
+            const SEE_MASK_FLAG_NO_UI: u32 = 0x400;
             const SW_SHOWNORMAL: i32 = 1;
 
             unsafe extern "system" {
                 fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
             }
 
-            let wide: Vec<u16> = dir.as_ref().as_os_str().encode_wide().chain(Some(0)).collect();
+            // ShellExecuteExW 不继承我们的标准句柄，但路径本身仍要先确认存在；
+            // canonicalize 把相对路径固定下来。
+            let raw = dir.as_ref();
+            let path = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+            if !path.is_dir() {
+                self.status = Some(format!("目录不存在: {}", raw.display()));
+                return;
+            }
+
+            // canonicalize 产出 \\?\ 前缀；Shell 对普通 Win32 路径更稳。
+            // 直接按 UTF-16 单元剥离，避免 to_string_lossy 把非法 Unicode 路径改坏。
+            fn shell_wide(path: &Path) -> Vec<u16> {
+                let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+                const BS: u16 = b'\\' as u16;
+                const Q: u16 = b'?' as u16;
+                if wide.starts_with(&[BS, BS, Q, BS, b'U' as u16, b'N' as u16, b'C' as u16, BS]) {
+                    // \\?\UNC\server\share → \\server\share
+                    let mut out = vec![BS, BS];
+                    out.extend_from_slice(&wide[8..]);
+                    out.push(0);
+                    out
+                } else if wide.starts_with(&[BS, BS, Q, BS]) {
+                    // \\?\C:\dir → C:\dir
+                    let mut out = wide[4..].to_vec();
+                    out.push(0);
+                    out
+                } else {
+                    let mut out = wide;
+                    out.push(0);
+                    out
+                }
+            }
+            let wide_file = shell_wide(&path);
+            let wide_verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
             let mut info = ShellExecuteInfoW {
                 cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-                mask: SEE_MASK_NOASYNC,
+                mask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
                 hwnd: 0,
-                verb: std::ptr::null(),
+                verb: wide_verb.as_ptr(),
+                file: wide_file.as_ptr(),
                 params: std::ptr::null(),
-                dir: std::ptr::null(),
+                directory: std::ptr::null(),
                 show: SW_SHOWNORMAL,
                 inst_app: 0,
-                file: wide.as_ptr(),
                 id_list: 0,
                 class_name: std::ptr::null(),
+                key_class: 0,
                 hot_key: 0,
-                h_monitor: 0,
-                h_process: 0,
+                icon_or_monitor: 0,
+                process: 0,
             };
-            if unsafe { ShellExecuteExW(&mut info) } != 0 {
-                self.status = Some(format!("已打开目录: {}", dir.as_ref().display()));
+
+            fn shell_error_text(inst_app: isize, fallback: std::io::Error) -> String {
+                match inst_app as i32 {
+                    0 => fallback.to_string(),
+                    2 => "系统找不到文件".to_string(),
+                    3 => "系统找不到路径".to_string(),
+                    4 => "没有关联程序或文件权限不足".to_string(),
+                    5 => "拒绝访问".to_string(),
+                    8 => "内存不足".to_string(),
+                    26 => "共享冲突".to_string(),
+                    27 => "未找到关联程序".to_string(),
+                    28 => "没有关联程序完成该操作".to_string(),
+                    29 => "DDE 事务失败".to_string(),
+                    30 => "DDE 忙".to_string(),
+                    31 => "DDE 请求失败".to_string(),
+                    n if n > 32 => fallback.to_string(),
+                    n => format!("ShellExecuteExW 错误码 {n}（{}）", fallback),
+                }
+            }
+
+            let ok = unsafe { ShellExecuteExW(&mut info) } != 0 && info.inst_app > 32;
+            if ok {
+                self.status = Some(format!("已打开目录: {}", raw.display()));
             } else {
-                self.status = Some(format!("打开目录失败: {}", std::io::Error::last_os_error()));
+                let last = std::io::Error::last_os_error();
+                self.status = Some(format!(
+                    "打开目录失败: {}",
+                    shell_error_text(info.inst_app, last)
+                ));
             }
         }
         #[cfg(not(windows))]
@@ -11150,7 +11081,7 @@ mod vscode_tests {
 #[cfg(all(test, windows))]
 mod update_tests {
     use super::{
-        apply_net, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
+        current_proxy, asset_table_from_json, assets_from_html, candidate_chains, exe_asset_from_html,
         proxy_port_open, set_net_override, NetOverride,
         extract_zip, fetch_release_assets, fetch_release_list, find_exe_in_stage,
         is_plausible_tag, parse_release_list, parse_tag, download_tool_archive,
@@ -11246,28 +11177,13 @@ mod update_tests {
 
     #[test]
     fn downloads_use_requested_net_mode() {
-        // 强制直连：--noproxy *，且代理环境变量被清掉。
+        // 进程内客户端：Direct = 无代理，Proxy = 指定地址（等价于 curl 的
+        // --noproxy * / --proxy），且不受残留代理环境变量影响。
         set_net_override(NetOverride::Direct);
-        let mut c = std::process::Command::new("curl");
-        assert!(!apply_net(&mut c));
-        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let i = args.iter().position(|a| a == "--noproxy").expect("强制直连必须带 --noproxy");
-        assert_eq!(args.get(i + 1).map(String::as_str), Some("*"));
-        assert!(!args.iter().any(|a| a == "--proxy"));
-        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            assert!(c.get_envs().all(|(key, val)| key != k || val.is_none()), "{k} 必须被清除");
-        }
+        assert_eq!(current_proxy(), None);
 
-        // 强制代理：--proxy 指向指定地址，代理环境变量同样被清掉。
         set_net_override(NetOverride::Proxy("http://127.0.0.1:7890".to_string()));
-        let mut c = std::process::Command::new("curl");
-        assert!(apply_net(&mut c));
-        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        let i = args.iter().position(|a| a == "--proxy").expect("强制代理必须带 --proxy");
-        assert_eq!(args.get(i + 1).map(String::as_str), Some("http://127.0.0.1:7890"));
-        for k in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-            assert!(c.get_envs().all(|(key, val)| key != k || val.is_none()), "{k} 必须被清除");
-        }
+        assert_eq!(current_proxy().as_deref(), Some("http://127.0.0.1:7890"));
         set_net_override(NetOverride::Auto);
     }
 
