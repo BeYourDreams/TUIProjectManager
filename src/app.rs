@@ -236,6 +236,8 @@ pub enum ConfirmDialog {
     },
     /// 关闭软件时仍有运行中的会话，需二次确认。
     CloseApp { running: usize },
+    /// 自更新装好后点「重启应用」：与关软件同款占用提醒，确认后 spawn 新进程退出。
+    RestartApp { running: usize },
 }
 
 /// 页签栏点击/右键菜单产生的动作。
@@ -4595,7 +4597,18 @@ fn strip_geom_for_frame(
 
     /// 重启应用：以新进程启动当前 exe（透传原参数）后关闭本进程。
     /// 新 exe 已替换到当前路径，重启即加载新版。
+    /// 有运行中的会话时先确认——与关软件同款，避免静默杀掉正在跑的任务。
     fn restart_app(&mut self) {
+        let running = self.running_tab_count();
+        if running > 0 {
+            self.confirm = Some(ConfirmDialog::RestartApp { running });
+            return;
+        }
+        self.do_restart();
+    }
+
+    /// 确认后的实际重启：spawn 新进程并退出本进程。
+    fn do_restart(&mut self) {
         log_update("重启应用：spawn 新进程并退出");
         // 必须启动正式名（新 exe 替换到正式名）。优先用安装时记住的路径：
         // 安装兜底可能把运行映像 rename 成 .old，current_exe() 不再等于正式名，
@@ -9082,6 +9095,10 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                 confirm_label = "仍要退出";
                 format!("当前有 {running} 个终端页签正在运行，退出会终止其中的进程。确定退出吗？")
             }
+            ConfirmDialog::RestartApp { running } => {
+                confirm_label = "仍要重启";
+                format!("当前有 {running} 个终端页签正在运行，重启会终止其中的进程并启动新版本。确定重启吗？")
+            }
         };
         let mut yes = false;
         let mut no = false;
@@ -9120,10 +9137,14 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                     self.close_confirmed = true;
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                ConfirmDialog::RestartApp { .. } => self.do_restart(),
             }
         } else if !no {
             self.confirm = Some(dialog);
-        } else if matches!(dialog, ConfirmDialog::TabOperation { .. } | ConfirmDialog::CloseApp { .. }) {
+        } else if matches!(
+            dialog,
+            ConfirmDialog::TabOperation { .. } | ConfirmDialog::CloseApp { .. } | ConfirmDialog::RestartApp { .. }
+        ) {
             // 弹窗期间屏蔽了终端焦点，取消后得把键盘还给当前终端。
             self.refresh_focus();
         }
@@ -9185,7 +9206,10 @@ impl eframe::App for ClientApp {
             let running = self.running_tab_count();
             if running > 0 {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if !matches!(self.confirm, Some(ConfirmDialog::CloseApp { .. })) {
+                if !matches!(
+                    self.confirm,
+                    Some(ConfirmDialog::CloseApp { .. } | ConfirmDialog::RestartApp { .. })
+                ) {
                     self.confirm = Some(ConfirmDialog::CloseApp { running });
                 }
             }
@@ -9770,7 +9794,11 @@ if self.spawning.is_empty() && !self.restore_slots.is_empty() {
                     let overlay_open = self.settings_open
                         || matches!(
                             self.confirm,
-                            Some(ConfirmDialog::TabOperation { .. } | ConfirmDialog::CloseApp { .. })
+                            Some(
+                                ConfirmDialog::TabOperation { .. }
+                                    | ConfirmDialog::CloseApp { .. }
+                                    | ConfirmDialog::RestartApp { .. },
+                            )
                         );
                     let mut term_focused_eff = self.term_focused && !overlay_open;
                     let status = &mut self.status;
