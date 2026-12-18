@@ -21,10 +21,6 @@ const STARTUP_GRACE_MS: u64 = 10_000;
 /// 最多每 CONFIG_SAVE_INTERVAL 写盘一次；页签结构变化、显式保存都立即落盘。
 const CONFIG_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// 定期检查更新的间隔：只在启动（一次）+ 此后每 10 分钟静默检查。
-/// 以前新开页签也会顺带触发一次全量检查，等于「用得越勤查得越勤」。
-const UPDATE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1800);
-
 /// 全部静止时的慢心跳帧间隔（cmd/conhost 式节能：无脏区不持续重绘）。
 /// 输出到达、鼠标/键盘事件都走 request_repaint() 即时唤醒，心跳只负责
 /// 兜底捕获无事件干系的状态推进（任务完成通知稳定窗口、状态栏倒计时等）。
@@ -3491,9 +3487,12 @@ pub struct ClientApp {
     titlebar_restore_at: Option<std::time::Instant>,
     /// 上次配置成功落盘时刻：窗口拖动/缩放变化时按它节流（见 CONFIG_SAVE_INTERVAL）。
     last_config_save: std::time::Instant,
-    /// 上次发起更新检查的时刻：定期检查按 [`UPDATE_CHECK_INTERVAL`] 节流，
+    /// 上次发起更新检查的时刻：定期检查按设置页的间隔节流，
     /// 手动点「🔄 检查更新」也刷新它（免得刚点完 1 秒后定期检查又发一遍）。
     last_update_check: std::time::Instant,
+    /// 「自动检查间隔」数字输入框的编辑缓冲：编辑期以它为准（每帧从配置重建会
+    /// 把刚敲的字冲掉），失焦后回填配置里的夹紧值。
+    update_interval_edit: String,
     /// 连续落盘失败标记：每个失败区间只在状态栏提示一次，避免反复刷屏。
     config_save_failed: bool,
     /// 终端会话用 egui 上下文做 OSC 52 剪贴板写入并传给后台解析线程。
@@ -4192,6 +4191,7 @@ restore_active: None,
             titlebar_restore_at: None,
             last_config_save: std::time::Instant::now(),
             last_update_check: std::time::Instant::now(),
+            update_interval_edit: String::new(),
             config_save_failed: false,
 
             ctx,
@@ -4393,6 +4393,8 @@ fn strip_geom_for_frame(
         self.settings_new_tool_dir.clear();
         // 判完成延迟输入框：每次打开都从当前配置回填，避免上次未失焦/未保存的残值。
         self.done_quiet_edit = format!("{:.2}", self.config.settings.done_quiet_ms as f64 / 1000.0);
+        self.update_interval_edit =
+            format!("{}", self.config.settings.update_check_interval_minutes);
         self.settings_open = true;
         // 打开动作发生在设置窗口绘制之前（状态栏提示 / 右下角按钮同帧调用）。
         self.settings_just_opened = true;
@@ -6866,6 +6868,9 @@ match self.config.settings.project_sort {
         self.tab_state_section_ui(ui);
         ui.separator();
         ui.add_space(6.0);
+        self.update_interval_section_ui(ui);
+        ui.separator();
+        ui.add_space(6.0);
         self.render_section_ui(ui);
         ui.separator();
         ui.add_space(6.0);
@@ -7181,6 +7186,81 @@ match self.config.settings.project_sort {
         self.done_quiet_edit = buf;
     }
 
+    /// 设置页的「🔄 自动检查更新」区：间隔以分钟输入（默认 60）。
+    ///
+    /// 启动时会检查一次，此后按这个间隔静默检查；手动点「🔄 检查更新」会
+    /// 重置计时。编辑期只更新内存配置不落盘，失焦/±1 时按夹紧值回填并写盘。
+    fn update_interval_section_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::config::{
+            clamp_update_check_interval_minutes, UPDATE_CHECK_INTERVAL_MAX_MINUTES,
+            UPDATE_CHECK_INTERVAL_MIN_MINUTES,
+        };
+
+        ui.label(RichText::new("🔄 自动检查更新").strong());
+        let mut buf = std::mem::take(&mut self.update_interval_edit);
+        let mut commit_now = false;
+        let (resp, minus, plus) = ui
+            .horizontal(|ui| {
+                ui.label("检查间隔");
+                let resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut buf)
+                            .desired_width(80.0)
+                            .hint_text("60"),
+                    )
+                    .on_hover_text(
+                        "自动检查 GitHub Release 新版本的间隔（分钟）。\n\
+                         合法范围 1 ~ 1440 分钟（24 小时）。\n\
+                         启动时会检查一次；手动点「🔄 检查更新」会重置计时。",
+                    );
+                ui.label("分钟");
+                let minus = ui
+                    .button("-10")
+                    .on_hover_text("减少 10 分钟")
+                    .clicked();
+                let plus = ui
+                    .button("+10")
+                    .on_hover_text("增加 10 分钟")
+                    .clicked();
+                (resp, minus, plus)
+            })
+            .inner;
+        ui.label(
+            RichText::new(
+                "每隔这段时间静默检查一次本软件的新版本（结果只进状态栏，不弹窗）。\n\
+                 调大：减少网络请求、省电；调小：更快发现新版本，但请求更频繁。",
+            )
+            .weak()
+            .small(),
+        );
+
+        if minus || plus {
+            let delta: i64 = if plus { 10 } else { -10 };
+            let m = (self.config.settings.update_check_interval_minutes as i64 + delta)
+                .clamp(
+                    UPDATE_CHECK_INTERVAL_MIN_MINUTES as i64,
+                    UPDATE_CHECK_INTERVAL_MAX_MINUTES as i64,
+                ) as u64;
+            self.config.settings.update_check_interval_minutes = m;
+            buf = format!("{m}");
+            commit_now = true;
+        } else if resp.changed() {
+            // 只收数字字符；空串保留（等失焦回填），非法输入不写配置。
+            let digits: String = buf.chars().filter(|c| c.is_ascii_digit()).collect();
+            buf = digits;
+            if let Ok(m) = buf.parse::<u64>() {
+                self.config.settings.update_check_interval_minutes =
+                    clamp_update_check_interval_minutes(m);
+            }
+        }
+        if resp.lost_focus() || commit_now {
+            let m = self.config.settings.update_check_interval_minutes;
+            buf = format!("{m}");
+            self.save_config(format!("自动检查更新间隔已保存：{m} 分钟"));
+        }
+        self.update_interval_edit = buf;
+    }
+
     /// 进设置页时读一次「上次展开哪一块」（egui persisted，与折叠状态一样跨重
     /// 启）。只读一次：`open_settings_sec` 是互斥的唯一真相，每次进来都重读会把
     /// 用户刚点开的块又拉回旧值。
@@ -7317,7 +7397,7 @@ match self.config.settings.project_sort {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("🔄 检查更新")
-                .on_hover_text("从 GitHub Release 检查本软件 + pi + opencode 的最新版本（启动/新开页签时也会自动检查）")
+                .on_hover_text("从 GitHub Release 检查本软件 + pi + opencode 的最新版本（启动时检查一次，此后按设置页的间隔自动检查）")
                 .clicked()
             {
                 self.check_updates(false);
@@ -9180,9 +9260,13 @@ impl eframe::App for ClientApp {
             }
         }
 
-        // 定期静默检查更新：每 UPDATE_CHECK_INTERVAL 一次（空闲心跳 500ms，
-        // 所以准点到；不弹窗，结果只进状态栏）。
-        if self.last_update_check.elapsed() >= UPDATE_CHECK_INTERVAL {
+        // 定期静默检查更新：间隔可在设置页调（默认 60 分钟，见
+        // `settings.update_check_interval_minutes`）；空闲心跳 500ms 所以准点到。
+        // 不弹窗，结果只进状态栏。
+        let interval = std::time::Duration::from_secs(
+            self.config.settings.update_check_interval_minutes * 60,
+        );
+        if self.last_update_check.elapsed() >= interval {
             self.check_updates(true);
         }
         // （DwmSetWindowAttribute 触发 DWM 重算非客户区，重置 winit 的 hover 跟踪
@@ -11018,6 +11102,7 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             titlebar_restore_at: None,
             last_config_save: std::time::Instant::now(),
             last_update_check: std::time::Instant::now(),
+            update_interval_edit: String::new(),
             config_save_failed: false,
             ctx: egui::Context::default(),
             dir_exists_cache: Default::default(),

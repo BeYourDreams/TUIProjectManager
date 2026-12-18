@@ -89,6 +89,23 @@ fn default_done_quiet_ms() -> u64 {
     3_000
 }
 
+fn default_update_check_interval_minutes() -> u64 {
+    60
+}
+
+/// 自动检查更新间隔的合法区间（分钟）。
+///
+/// 下界 1 分钟：低于 1 分钟会在空闲心跳（500ms）里反复触发网络请求，既费电
+/// 也容易被 GitHub 限流。上界 24 小时：再长就等于关掉自动检查，不如去设置页
+/// 手动点「🔄 检查更新」。
+pub const UPDATE_CHECK_INTERVAL_MIN_MINUTES: u64 = 1;
+pub const UPDATE_CHECK_INTERVAL_MAX_MINUTES: u64 = 1_440;
+
+/// 把配置里（或手改过的）自动检查间隔夹回合法区间：越界值不报错、直接夹住。
+pub fn clamp_update_check_interval_minutes(v: u64) -> u64 {
+    v.clamp(UPDATE_CHECK_INTERVAL_MIN_MINUTES, UPDATE_CHECK_INTERVAL_MAX_MINUTES)
+}
+
 /// 页签「✅ 判完成」的静默门槛的合法区间（毫秒）。
 ///
 /// 下界 1s：低于 1s 时屏幕任何一格的变化都会被立刻当成“在跑”，而命令输出
@@ -212,6 +229,11 @@ pub struct Settings {
     /// 调大 = 少谎报完成、✅ 更晚亮；调小 = ✅ 更快亮、更易误判。
     #[serde(default = "default_done_quiet_ms")]
     pub done_quiet_ms: u64,
+    /// 自动检查 GitHub Release 新版本的间隔（分钟）。默认 60。
+    /// 启动时会检查一次，此后按这个间隔静默检查；手动点「🔄 检查更新」会
+    /// 重置计时。合法范围 1..=1440（见 [`clamp_update_check_interval_minutes`]）。
+    #[serde(default = "default_update_check_interval_minutes")]
+    pub update_check_interval_minutes: u64,
     /// 终端字形是否走共享纹理图集 + 顶点批渲染。默认关：逐格走 egui 排版，
     /// 不建图集/纹理/mesh，内存更低（设置页可随时切换）。
     #[serde(default)]
@@ -264,6 +286,7 @@ impl Default for Settings {
             notify_flash: true,
 
             done_quiet_ms: default_done_quiet_ms(),
+            update_check_interval_minutes: default_update_check_interval_minutes(),
             gpu_accel: false,
             blocked_keys: default_blocked_keys(),
             settings_win_pos: None,
@@ -369,6 +392,8 @@ pub fn load_from(dir: &std::path::Path) -> Config {
 /// 一个语义上不存在的数。
 fn sanitize_settings(s: &mut Settings) {
     s.done_quiet_ms = clamp_done_quiet_ms(s.done_quiet_ms);
+    s.update_check_interval_minutes =
+        clamp_update_check_interval_minutes(s.update_check_interval_minutes);
 }
 
 /// 启动命令列表去重（按 tui_command_key 等价判重，保留首次出现的写法）：
@@ -1060,6 +1085,37 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         )
         .unwrap();
         assert_eq!(load_from(&dir).settings.done_quiet_ms, DONE_QUIET_MIN_MS);
+    }
+
+    /// 自动检查更新间隔：默认 60 分钟；旧配置缺字段时回落默认；出界值夹回区间。
+    #[test]
+    fn update_check_interval_default_and_clamped() {
+        assert_eq!(Settings::default().update_check_interval_minutes, 60);
+        let old: Settings = serde_json::from_str(r#"{"tui_commands":["nvim"]}"#).unwrap();
+        assert_eq!(old.update_check_interval_minutes, 60);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("update_check_interval_minutes"), "要落盘才能在设置页调: {json}");
+
+        assert_eq!(clamp_update_check_interval_minutes(0), UPDATE_CHECK_INTERVAL_MIN_MINUTES);
+        assert_eq!(clamp_update_check_interval_minutes(60), 60);
+        assert_eq!(clamp_update_check_interval_minutes(UPDATE_CHECK_INTERVAL_MAX_MINUTES), UPDATE_CHECK_INTERVAL_MAX_MINUTES);
+        assert_eq!(clamp_update_check_interval_minutes(UPDATE_CHECK_INTERVAL_MAX_MINUTES + 1), UPDATE_CHECK_INTERVAL_MAX_MINUTES);
+        assert_eq!(clamp_update_check_interval_minutes(u64::MAX), UPDATE_CHECK_INTERVAL_MAX_MINUTES);
+
+        // 加载路径也要夹（手改 config.json 是真实场景）。
+        let dir = tmp_dir("update_interval");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"settings":{"update_check_interval_minutes":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_from(&dir).settings.update_check_interval_minutes, UPDATE_CHECK_INTERVAL_MIN_MINUTES);
+
+        // 合法值能正常往返。
+        let mut s = Settings::default();
+        s.update_check_interval_minutes = 120;
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.update_check_interval_minutes, 120);
     }
 
     /// 每个测试一份独立临时目录
