@@ -4822,11 +4822,70 @@ fn strip_geom_for_frame(
         }
     }
 
-    /// 用系统文件管理器（Windows 为 explorer）打开目录，结果写入状态栏。
+    /// 用系统文件管理器打开目录，结果写入状态栏。
+    ///
+    /// Windows 下不用 `Command::new("explorer").spawn()`：GUI 子系统的进程若
+    /// 标准句柄处于异常状态（被关闭 / 指向已失效的管道），CreateProcess 继承
+    /// 句柄时会直接失败并报 `句柄无效 (os error 6)`，哪怕目录本身完全正常。
+    /// ShellExecuteEx 由 shell 负责打开目录，不继承这些句柄，规避该问题。
     fn open_explorer(&mut self, dir: impl AsRef<Path>) {
-        match std::process::Command::new("explorer").arg(dir.as_ref()).spawn() {
-            Ok(_) => self.status = Some(format!("已打开目录: {}", dir.as_ref().display())),
-            Err(e) => self.status = Some(format!("打开目录失败: {e}")),
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+
+            #[repr(C)]
+            struct ShellExecuteInfoW {
+                cb_size: u32,
+                mask: u32,
+                hwnd: isize,
+                verb: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+                inst_app: isize,
+                file: *const u16,
+                id_list: isize,
+                class_name: *const u16,
+                hot_key: isize,
+                h_monitor: isize,
+                h_process: isize,
+            }
+            const SEE_MASK_NOASYNC: u32 = 0x100;
+            const SW_SHOWNORMAL: i32 = 1;
+
+            unsafe extern "system" {
+                fn ShellExecuteExW(info: *mut ShellExecuteInfoW) -> i32;
+            }
+
+            let wide: Vec<u16> = dir.as_ref().as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut info = ShellExecuteInfoW {
+                cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+                mask: SEE_MASK_NOASYNC,
+                hwnd: 0,
+                verb: std::ptr::null(),
+                params: std::ptr::null(),
+                dir: std::ptr::null(),
+                show: SW_SHOWNORMAL,
+                inst_app: 0,
+                file: wide.as_ptr(),
+                id_list: 0,
+                class_name: std::ptr::null(),
+                hot_key: 0,
+                h_monitor: 0,
+                h_process: 0,
+            };
+            if unsafe { ShellExecuteExW(&mut info) } != 0 {
+                self.status = Some(format!("已打开目录: {}", dir.as_ref().display()));
+            } else {
+                self.status = Some(format!("打开目录失败: {}", std::io::Error::last_os_error()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match std::process::Command::new("xdg-open").arg(dir.as_ref()).spawn() {
+                Ok(_) => self.status = Some(format!("已打开目录: {}", dir.as_ref().display())),
+                Err(e) => self.status = Some(format!("打开目录失败: {e}")),
+            }
         }
     }
 
