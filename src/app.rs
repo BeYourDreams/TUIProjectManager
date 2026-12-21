@@ -1440,6 +1440,8 @@ fn download_chain(
         let ct_secs: u64 = ct.parse().unwrap_or(if ch.pool { 5 } else { 8 });
         let kind = if ch.pool { "镜像" } else { "直连" };
         let before = file_len(&tmp);
+        // ponytail: emit now (resume offset / connect phase) so UI shows progress before first chunk; ceiling: total may be 0 until server responds. Upgrade: propagate Content-Length from net::download_to.
+        let _ = progress_tx.send((before, total));
         log_update(&format!(
             "下载 链 {i}/{n}（{kind}，第 {:.0}s，续传 {before} 字节）: {}",
             start.elapsed().as_secs_f64(),
@@ -1458,8 +1460,8 @@ fn download_chain(
             &tmp,
             total,
             &dl_cancel,
-            move |done| {
-                let _ = tx.send((done, total));
+            move |done, total_now| {
+                let _ = tx.send((done, total_now));
             },
         );
         let got = file_len(&tmp);
@@ -6188,8 +6190,10 @@ let s = TAB_GAP;
                 Self::format_bytes(downloaded),
                 Self::format_bytes(total)
             )
+        } else if downloaded > 0 {
+            format!("已下载 {}", Self::format_bytes(downloaded))
         } else {
-            Self::format_bytes(downloaded)
+            "连接中…".to_string()
         }
     }
 

@@ -180,7 +180,7 @@ pub fn download_to(
     shard: &Path,
     total_hint: u64,
     cancel: &Arc<AtomicBool>,
-    progress: impl Fn(u64),
+    progress: impl Fn(u64, u64),
 ) -> Result<(), String> {
     let v = probe_validator(url, proxy, connect_timeout, total_timeout);
     let total = if v.total > 0 { v.total } else { total_hint };
@@ -189,8 +189,11 @@ pub fn download_to(
     if total > 0 && have >= total {
         // 已完整：指纹未知时按长度判定（调用方还有 looks_like_exe/zip 与
         // 字节数对账兜底）。
+        progress(have, total);
         return Ok(());
     }
+    // ponytail: emit before connect/read so UI doesn't look frozen; ceiling: total may still be 0. Upgrade: stream response Content-Length updates.
+    progress(have, total);
 
     // 安全续传条件：有分片 + 服务器声明支持 Range + 分片未超总长。
     // 用当前源的 ETag/Last-Modified 做 If-Range（各镜像返回的格式可能不同，
@@ -277,7 +280,7 @@ pub fn download_to(
                 }
                 have += n as u64;
                 last_byte.store(now_secs(), Ordering::Relaxed);
-                progress(have);
+                progress(have, total);
             }
             Err(e) => {
                 read_err = Some(format!("读取下载流失败: {e}"));
