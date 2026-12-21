@@ -4312,16 +4312,22 @@ fn strip_geom_for_frame(
     /// 一次拉起 3×12 个 curl 进程），结果各自变成状态栏的下载按钮。
     fn check_updates(&mut self, silent: bool) {
         self.last_update_check = std::time::Instant::now();
-        if !silent {
-            self.status = Some("正在检查更新…".to_string());
+        if self.update_done {
+            if !silent {
+                self.status = Some("新版本已下载，重启后生效".to_string());
+            }
+        } else {
+            if !silent {
+                self.status = Some("正在检查更新…".to_string());
+            }
+            let tx = self.check_tx.clone();
+            let redraw_tx = self.redraw_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(fetch_latest_release());
+                // try_send：通道满说明已有待处理重绘，本次唤醒请求可安全丢弃。
+                let _ = redraw_tx.try_send(());
+            });
         }
-        let tx = self.check_tx.clone();
-        let redraw_tx = self.redraw_tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(fetch_latest_release());
-            // try_send：通道满说明已有待处理重绘，本次唤醒请求可安全丢弃。
-            let _ = redraw_tx.try_send(());
-        });
         self.check_tool_updates();
     }
 
@@ -9383,22 +9389,27 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
 
         // 更新检查结果回到状态栏（下载进度不走这里：那只在设置页按钮后面刷）。
         if let Ok((msg, latest)) = self.update_rx.try_recv() {
-            self.dl_progress = None; // 任何一条终态/中间态消息都让上一条进度过期
-            // 完成消息只在下载线程成功替换 exe 后发出：置标记，状态栏改显
-            // 「重启应用」按钮。失败消息（“下载失败…重试”）不含该前缀。
-            if msg.contains("下载完成") {
-                self.update_done = true;
+            // 已下载待重启：忽略迟到的“发现新版本”检查结果，避免重复提示下载。
+            if self.update_done && latest.is_some() {
+                // no-op
+            } else {
+                self.dl_progress = None; // 任何一条终态/中间态消息都让上一条进度过期
+                // 完成消息只在下载线程成功替换 exe 后发出：置标记，状态栏改显
+                // 「重启应用」按钮。失败消息（“下载失败…重试”）不含该前缀。
+                if msg.contains("下载完成") {
+                    self.update_done = true;
+                }
+                // 取消/失败时立即重置 downloading 状态，UI 即时恢复。
+                // **中间态的「第 n/5 次…自动重试」不能复位**：复位会让「✕ 取消」
+                // 按钮消失，下载线程却还在后台重试 → 用户按不到停止（无限循环体感）。
+                if msg.contains("已取消") || msg.contains("已停止重试") || msg.contains("已停止自动重试") {
+                    self.downloading = false;
+                    self.download_progress_rx = None;
+                }
+                self.status = Some(msg);
+                self.update_latest = latest;
+                ctx.request_repaint();
             }
-            // 取消/失败时立即重置 downloading 状态，UI 即时恢复。
-            // **中间态的「第 n/5 次…自动重试」不能复位**：复位会让「✕ 取消」
-            // 按钮消失，下载线程却还在后台重试 → 用户按不到停止（无限循环体感）。
-            if msg.contains("已取消") || msg.contains("已停止重试") || msg.contains("已停止自动重试") {
-                self.downloading = false;
-                self.download_progress_rx = None;
-            }
-            self.status = Some(msg);
-            self.update_latest = latest;
-            ctx.request_repaint();
         }
         // 下载进度只存文本，画在设置页更新区（状态栏不再被每秒十余次的百分比刷屏）。
         if let Some(rx) = &self.download_progress_rx
