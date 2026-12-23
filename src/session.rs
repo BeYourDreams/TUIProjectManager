@@ -241,9 +241,9 @@ pub struct Session {
     /// caret_scan 缓存是否过期（内容只在解析线程变化）。
     pub parse_gen: Arc<AtomicU64>,
     /// 隐藏光标（DECSET 25 关）时的自绘光标格扫描缓存：
-    /// (解析代数, 行, 列)。代数没变就直接复用，
-    /// 免去每帧 rows×cols 的全屏网格扫描。offset 恒为 0。
-    pub caret_scan: Option<(u64, Line, Column)>,
+    /// (快照代数, 视口偏移, 行, 列)。快照代数+偏移没变就直接复用，
+    /// 免去每帧 rows×cols 的全屏网格扫描。
+    pub caret_scan: Option<(u64, usize, Line, Column)>,
     /// 最近一次**屏幕可见字符真的变了**的时刻（reader 逐块比对可见格快照）。
     /// 「在动」的唯一可靠信号：spinner/时钟/进度条都改字符，而纯转义重绘
     /// （整屏重画同样的字）不改——后者正是字节启发式把静止画面误判成「在跑」

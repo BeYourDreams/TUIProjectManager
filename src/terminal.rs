@@ -246,17 +246,13 @@ fn copy_selection(
     }
 }
 
-/// 把粘贴文本里连续出现的多个空格合并为一个（如 `Boundary   ` 里多空格缩进），
-/// 粘贴到终端时保持单个空格，避免把对齐空格当回显文本送进子进程。
-fn collapse_spaces(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut prev_space = false;
-    for c in s.chars() {
-        if c == ' ' { if prev_space { continue; } prev_space = true; }
-        else { prev_space = false; }
-        out.push(c);
-    }
-    out
+/// 粘贴换行归一化：Windows 剪贴板是 \r\n，先统一成 \n 再按模式输出。
+/// bracketed（支持转义序列的 TUI/编辑器）：保留 \n，由对端自己处理缩进与多行。
+/// 非 bracketed（普通 shell）：转成 \r，让行纪律逐行执行；先合 \r\n 避免双回车。
+/// 保留代码缩进与对齐空格（残片断词空格由 strip_ansi 负责）。
+fn normalize_paste_newlines(s: &str, bracketed: bool) -> String {
+    let lf = s.replace("\r\n", "\n").replace('\r', "\n");
+    if bracketed { lf } else { lf.replace('\n', "\r") }
 }
 
 /// 去掉文本中的 ANSI 转义序列（CSI/OSC/ESC 等），防止粘贴时把终端控制码当字面文本插入。
@@ -713,6 +709,27 @@ fn lookup_cell<'a>(
         cells.iter().map(|(p, c)| ((p.line.0, p.column.0), c)).collect()
     });
     m.get(&(line, col)).copied()
+}
+
+/// 自绘输入光标格判据：pi 用黑白反色格画输入光标（随方向键移动）。
+fn is_caret_cell(cell: &CellSnap) -> bool {
+    matches!(
+        (cell.fg, cell.bg),
+        (Color::Named(NamedColor::Black), Color::Named(NamedColor::White))
+            | (Color::Named(NamedColor::White), Color::Named(NamedColor::Black))
+    )
+}
+
+/// 强判据：2 格同色反色小块（光标格 + 右侧 1 格反色空格）。选区、diff 高亮、
+/// 状态栏键帽等多格反色块不算；找不到强候选时才退回单个 is_caret_cell。
+fn is_strong_caret<'a>(mut get: impl FnMut(usize) -> Option<&'a CellSnap>, col: usize) -> bool {
+    let Some(first) = get(col) else { return false; };
+    if !is_caret_cell(first) { return false; }
+    let Some(second) = get(col + 1) else { return false; };
+    if !is_caret_cell(second) || (second.fg, second.bg) != (first.fg, first.bg) {
+        return false;
+    }
+    !get(col + 2).is_some_and(is_caret_cell)
 }
 
 /// 按当前可用面积与等宽字体计算终端网格行列数。
@@ -1628,15 +1645,13 @@ egui::Event::Copy => {
                             // 被当字面文本插入输入行。
                             let cleaned = strip_ansi(text);
                             if cleaned.is_empty() { continue; }
-                            // 多个空格合并为一个（粘贴侧统一：断词乱码已补空格，
-                            // 连续多空格缩进也归一，避免把对齐空格当字面回显文本送进子进程）。
-                            let cleaned = collapse_spaces(&cleaned);
-                            if cleaned.is_empty() { continue; }
                             let bracketed = sess
                                 .term
                                 .read()
                                 .map(|t| t.mode().contains(TermMode::BRACKETED_PASTE))
                                 .unwrap_or(false);
+                            let cleaned = normalize_paste_newlines(&cleaned, bracketed);
+                            if cleaned.is_empty() { continue; }
                             if bracketed {
                                 let mut v = b"\x1b[200~".to_vec();
                                 v.extend_from_slice(cleaned.as_bytes());
@@ -2037,46 +2052,51 @@ if plain_blank {
         let mut cpoint = cursor_point;
         if !show_cursor {
             // 全屏扫描代价 rows×cols，每帧都扫不划算：内容只在解析线程变化，
-            // 用解析代数做缓存键——没变就直接复用上次找到的自绘光标位置；
+            // 用快照代数+偏移做缓存键——没变就直接复用上次找到的自绘光标位置；
             // 任一变了才重扫并回填缓存。
-            let cur_gen = sess.parse_gen.load(Ordering::Relaxed);
+            // 缓存键必须是本帧快照的 snap_gen + offset：parse_gen 是 reader 读块计数，
+            // 半重绘中间态也会推进它，导致错误的 caret 被钉住直到下一次输出。
+            let cur_gen = snap.snap_gen;
             let disp_off = offset;
             let cached = match sess.caret_scan {
-                Some((g, line, col)) if g == cur_gen => {
+                Some((g, off, line, col)) if g == cur_gen && off == disp_off => {
                     Some(Point::new(line, col))
                 }
                 _ => None,
             };
             let found = cached.or_else(|| {
-                let is_caret = |cell: &CellSnap| {
-                    matches!(
-                        (cell.fg, cell.bg),
-                        (Color::Named(NamedColor::Black), Color::Named(NamedColor::White))
-                            | (Color::Named(NamedColor::White), Color::Named(NamedColor::Black))
-                    )
-                };
-                // 自底向上找反色格：输入行在 UI 最下方，必然优先命中。
-                let mut hit = None;
+                // 自底向上找反色格：强候选（2 格同色反色小块）优先于单个反色格，
+                // 避免多行粘贴后内容区的选区/diff 反色把光标吸走。
+                let mut weak_hit = None;
+                let mut strong_hit = None;
                 'outer: for r in (0..rows).rev() {
                     let line = Line(r as i32 - disp_off as i32);
                     for col in 0..cols {
                         // O(1) HashMap 查找，替代 O(n) 线性扫描。
-                        if let Some(cell) = lookup_cell(
+                        let Some(cell) = lookup_cell(
                             &mut cell_map,
                             snapshot_cells,
                             show_cursor,
                             line.0,
                             col,
-                        )
-                            && is_caret(cell)
-                        {
-                            hit = Some(Point::new(line, Column(col)));
+                        ) else { continue; };
+                        if !is_caret_cell(cell) { continue; }
+                        let p = Point::new(line, Column(col));
+                        let get = |c: usize| (c < cols).then(|| lookup_cell(
+                            &mut cell_map, snapshot_cells, show_cursor, line.0, c,
+                        )).flatten();
+                        if is_strong_caret(get, col) {
+                            strong_hit = Some(p);
                             break 'outer;
+                        }
+                        if weak_hit.is_none() {
+                            weak_hit = Some(p);
                         }
                     }
                 }
+                let hit = strong_hit.or(weak_hit);
                 if let Some(p) = hit {
-                    sess.caret_scan = Some((cur_gen, p.line, p.column));
+                    sess.caret_scan = Some((cur_gen, disp_off, p.line, p.column));
                 }
                 hit
             });
@@ -2726,36 +2746,49 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("a[1:2b"), "a[1:2b");
     }
 
-    /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片替换为空格；collapse_spaces 把
-    /// 连续多个空格并为一个（换行、单个空格不动）。复制侧只过 strip_ansi
-    /// （残片→断词空格），不做 collapse——保留对齐空格（所见即所得）。
+    /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片替换为断词空格，
+    /// normalize_paste_newlines 只归一换行、保留代码缩进与对齐空格。
     #[test]
-    fn copy_side_strips_residue_but_keeps_spaces() {
-        // 用户实况：复制“换行和 T”，剪贴板里带残片，期望只有空格+T。
-        assert_eq!(strip_ansi("[13;5u[57442;1:3u T"), " T");
-        // 复制侧保留连续空格（代码缩进/对齐），仅清残片。
-        assert_eq!(strip_ansi("a   b[13;5u c"), "a   b c");
-        // 两端都有内容时残片替换为断词空格。
-        assert_eq!(strip_ansi("x[13;5u[57442;1:3uy"), "x y");
+    fn caret_candidate_prefers_small_inverse_run() {
+        let inv = || CellSnap {
+            fg: Color::Named(NamedColor::Black),
+            bg: Color::Named(NamedColor::White),
+            ..Default::default()
+        };
+        let plain = CellSnap::default();
+        // 2 格同色反色小块 → 强候选（起点）。
+        let row = [plain.clone(), inv(), inv(), plain.clone()];
+        assert!(is_strong_caret(|c| row.get(c), 1));
+        assert!(!is_strong_caret(|c| row.get(c), 2));
+        assert!(!is_strong_caret(|c| row.get(c), 0));
+        // 3 格及以上连续反色（选区/diff 高亮）不算强候选。
+        let wide = [inv(), inv(), inv(), plain.clone()];
+        assert!(!is_strong_caret(|c| wide.get(c), 0));
+        // 单格反色 → 弱候选兜底。
+        let single = [plain, inv(), plain];
+        assert!(!is_strong_caret(|c| single.get(c), 1));
+        assert!(is_caret_cell(&single[1]));
     }
+
     #[test]
-    fn paste_cleanup_collapses_spaces() {
-        assert_eq!(
-            collapse_spaces(&strip_ansi("Thinking...[13;5u[57442;1:3u 当前复现不了")),
-            "Thinking... 当前复现不了"
-        );
-        assert_eq!(
-            collapse_spaces(&strip_ansi("-w \"%{http_code}\n\"[13;5u[57442;1:3u--max-time")),
-            "-w \"%{http_code}\n\" --max-time"
-        );
-        // 正常文本里的连续空格也统一为一个；换行不动。
-        assert_eq!(collapse_spaces("a   b
-  c"), "a b
- c");
-        assert_eq!(collapse_spaces("single space"), "single space");
-        // 残片紧跟空格时（断词处），strip 吞掉该空格、补单个空格，最终不会双空格。
+    fn paste_keeps_indent_and_normalizes_newlines() {
+        // 残片整段只还原一个空格。
+        assert_eq!(strip_ansi("[13;5u[57442;1:3u T"), " T");
+        assert_eq!(strip_ansi("a   b[13;5u c"), "a   b c");
+        assert_eq!(strip_ansi("x[13;5u[57442;1:3uy"), "x y");
+        assert_eq!(strip_ansi("Thinking...[13;5u[57442;1:3u 当前复现不了"),
+                   "Thinking... 当前复现不了");
         assert_eq!(strip_ansi("x [13;5u y"), "x y");
-        assert_eq!(collapse_spaces(&strip_ansi("x [13;5u  y")), "x y");
+        // 代码缩进/对齐空格必须原样保留。
+        let code = "    fn main() {\r\n        println!(\"hi\");\r\n    }";
+        assert_eq!(
+            normalize_paste_newlines(&strip_ansi(code), true),
+            "    fn main() {\n        println!(\"hi\");\n    }"
+        );
+        // Windows \r\n 与孤立 \r 统一：bracketed 留 \n，非 bracketed 转 \r（不双回车）。
+        assert_eq!(normalize_paste_newlines("a\r\nb\rc", true), "a\nb\nc");
+        assert_eq!(normalize_paste_newlines("a\r\nb\rc", false), "a\rb\rc");
+        assert_eq!(normalize_paste_newlines("single space", true), "single space");
     }
 
 #[test]
