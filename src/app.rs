@@ -3387,6 +3387,11 @@ pub struct ClientApp {
     opencode_load_err: Option<String>,
     /// opencode 顶层 `model`（默认模型，程序不修改，仅展示）。
     opencode_default_model: String,
+    /// 连续拦截到的 panic 次数（UI 帧 / 逻辑帧各计一份）。
+    /// 连续多帧 panic = 那段代码每帧都崩：此时不再主动重绘
+    /// （否则日志被浸浸、CPU 空转），等用户交互再重试。
+    panic_streak_ui: u32,
+    panic_streak_logic: u32,
     /// 模型设置当前页签：0=pi，1=oh-my-pi，2=opencode。
     model_settings_tab: usize,
     /// 设置页当前展开的那一块（手风琴）：None = 全收起。它是互斥的**唯一真相**，
@@ -4072,6 +4077,8 @@ restore_active: None,
             opencode_models,
             opencode_load_err,
             opencode_default_model,
+            panic_streak_ui: 0,
+            panic_streak_logic: 0,
             model_settings_tab: 0,
             open_settings_sec: None,
             settings_sec_loaded: false,
@@ -8780,6 +8787,8 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
         }
         let mut dirty = false;
         let n = self.opencode_models.providers.len();
+        // 删除一律放到循环外执行：循环里直接 remove(i) 会让后续下标越界（panic）。
+        let mut provider_remove: Option<usize> = None;
         for i in 0..n {
             ui.indent(format!("provider[{i}]"), |ui| {
                 ui.horizontal(|ui| {
@@ -8806,8 +8815,7 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                         dirty = true;
                     }
                     if ui.small_button("删除供应商").clicked() {
-                        self.opencode_models.providers.remove(i);
-                        dirty = true;
+                        provider_remove = Some(i);
                     }
                 });
                 ui.horizontal(|ui| {
@@ -8853,6 +8861,7 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                         dirty = true;
                     }
                 });
+                let mut model_remove: Option<usize> = None;
                 let n_models = self.opencode_models.providers[i].models.len();
                 for mi in 0..n_models {
                     ui.horizontal(|ui| {
@@ -8881,10 +8890,13 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                             dirty = true;
                         }
                         if ui.small_button("删除模型").clicked() {
-                            self.opencode_models.providers[i].models.remove(mi);
-                            dirty = true;
+                            model_remove = Some(mi);
                         }
                     });
+                }
+                if let Some(mi) = model_remove {
+                    self.opencode_models.providers[i].models.remove(mi);
+                    dirty = true;
                 }
                 if ui.button("+ 添加模型").clicked() {
                     self.opencode_models.providers[i].models.push(config::OcModel {
@@ -8894,6 +8906,29 @@ fn merge_tui_command(list: &mut Vec<String>, cmd: &str, usable: fn(&str) -> bool
                     dirty = true;
                 }
             });
+        }
+        if let Some(i) = provider_remove {
+            self.opencode_models.providers.remove(i);
+            dirty = true;
+        }
+        // 默认模型引用的供应商被删掉→ opencode 启动时找不到模型（顶层 model 本程序不改，只提醒）。
+        let want = self
+            .opencode_default_model
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !want.is_empty()
+            && !self.opencode_models.providers.iter().any(|p| p.id.trim() == want)
+        {
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 160, 60),
+                format!(
+                    "默认模型 {} 引用的供应商已被删除，opencode 可能启动失败（顶层 model 请自行改）",
+                    self.opencode_default_model
+                ),
+            );
         }
         if ui.button("+ 添加供应商").clicked() {
             let mut p = config::OcProvider::default();
@@ -9210,7 +9245,345 @@ impl eframe::App for ClientApp {
         let _ = config::save(&self.config);
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// 同 ui：逻辑帧的 panic 也隔离（否则穿过 winit 事件循环直接退出进程）。
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let ctx2 = ctx.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.logic_body(ctx, frame))) {
+            Ok(()) => self.panic_streak_logic = 0,
+            Err(_) => {
+                self.panic_streak_logic += 1;
+                crate::log_crash("logic-panic", "逻辑帧 panic 已拦截（跳帧继续）");
+                if self.panic_streak_logic < 10 {
+                    ctx2.request_repaint();
+                }
+            }
+        }
+    }
+
+    /// 全局兜底：UI 帧内的 panic 不许把整个软件带崩。
+    /// panic 钩子已把现场（文件:line + 回溯）写进 crash.log（见 main.rs）；
+    /// 这里只做「记一笔 + 跳过本帧 + 请求重绘」，下一帧继续跑。
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui_body(ui, frame))) {
+            Ok(()) => self.panic_streak_ui = 0,
+            Err(_) => {
+                self.panic_streak_ui += 1;
+                crate::log_crash("ui-panic", "UI 帧 panic 已拦截（跳帧继续）");
+                self.status = Some("界面发生异常，已记录到 crash.log（软件继续运行）".to_string());
+                // 连续每帧都崩 = 那段代码死循环：停掉主动重绘，避免日志浸浸。
+                if self.panic_streak_ui < 10 {
+                    ctx.request_repaint();
+                }
+            }
+        }
+    }
+
+}
+
+impl ClientApp {
+    fn ui_body(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("tab_bar").show(ui, |ui| self.tab_bar(ui));
+        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            // 待启动会话在此 spawn：中央面板布局已定，ui.available_size() 即终端真实
+            // 面积，按它算行列数启动，TUI 首帧即按最终尺寸画整屏页，无需 resize 纠正。
+            // spawn 移到后台线程：ConPTY 初始化 + 子进程创建会阻塞 UI 数百毫秒，
+            // 导致首帧卡死、点击/键盘事件全部丢失。
+            let pending = std::mem::take(&mut self.pending_launch);
+            let pending_rel = std::mem::take(&mut self.pending_relaunch);
+            let has_new_spawns = !pending.is_empty() || !pending_rel.is_empty();
+            if has_new_spawns {
+                let geom = terminal::term_grid_size(ui);
+                let (cols, rows) = geom.unwrap_or((80, 24));
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.spawn_rx = Some(rx);
+                let history_lines = self.config.settings.history_lines;
+                for p in pending {
+                    let title = p.title.clone();
+                    let ctx = self.ctx.clone();
+                    let wake_ctx = ctx.clone();
+                    let tx = tx.clone();
+                    self.spawning.push((title, false, None));
+                    std::thread::spawn(move || {
+                        let result = session::spawn(
+                            &p.title, &p.dir, &p.cmd,
+                            cols as u16, rows as u16,
+                            history_lines,
+                            ctx,
+                        );
+                        let _ = tx.send((result, false, None));
+                        // spawn 完成立即唤醒 UI 应用页签（恒定帧率下最多省掉
+                        // 一帧 ~100ms 的等待；恢复/重启路径行为一致）。
+                        wake_ctx.request_repaint();
+                    });
+                }
+                for p in pending_rel {
+                    let title = p.title.clone();
+                    let tab_idx = p.tab_index;
+                    // spawn 完成后唤醒 UI：占位页签不是前台终端，不唤醒的话新会话
+                    // 出现要等到下一帧恒定帧（最多 ~100ms），明显延迟。
+                    let ctx = self.ctx.clone();
+                    let wake_ctx = ctx.clone();
+                    let tx = tx.clone();
+                    self.spawning.push((title, false, Some(tab_idx)));
+                    std::thread::spawn(move || {
+                        let result = session::spawn(
+                            &p.title, &p.dir, &p.cmd,
+                            cols as u16, rows as u16,
+                            history_lines,
+                            ctx,
+                        );
+                        let _ = tx.send((result, false, Some(tab_idx)));
+                        wake_ctx.request_repaint();
+                    });
+                }
+                self.screen = Screen::Main;
+            }
+            // 轮询后台 spawn 结果：先收进临时列表，再逐条处理，避免 &rx 与 &mut self 借用冲突。
+            let mut spawn_results: Vec<SpawnResult> = Vec::new();
+            if let Some(rx) = &self.spawn_rx {
+                while let Ok(item) = rx.try_recv() {
+                    self.spawning.pop();
+                    spawn_results.push(item);
+                }
+            }
+            for (result, is_restore, saved_index) in spawn_results {
+                if is_restore {
+                    let themed = self.apply_theme_to(result);
+                    if let Some(idx) = saved_index
+                        && let Some(slot) = self.restore_slots.get_mut(idx)
+                    {
+                        *slot = Some(themed);
+                    }
+                } else if let Some(relaunch_idx) = saved_index {
+                    match self.apply_theme_to(result) {
+                        Ok(sess) => {
+                            // 优先按标题找到对应占位页签（重启期间用户可能拖拽重排
+                            // 导致 relaunch_idx 不再指向它），避免幽灵占位页签永驻。
+                            let idx = self
+                                .tabs
+                                .iter()
+                                .position(|t| {
+                                    matches!(t, Tab::Placeholder { title } if title == &sess.title)
+                                })
+                                .unwrap_or_else(|| {
+                                    relaunch_idx.min(self.tabs.len().saturating_sub(1))
+                                });
+                            // 如果目标位置是 Placeholder（重启/切换命令），直接替换；
+                            // 否则 insert（崩溃恢复等场景）。
+                            if matches!(self.tabs.get(idx), Some(Tab::Placeholder { .. })) {
+                                self.tabs[idx] = Tab::Session(Box::new(sess));
+                            } else {
+                                self.tabs.insert(idx, Tab::Session(Box::new(sess)));
+                            }
+                            self.current = idx;
+                            self.term_focused = true;
+                            self.screen = Screen::Main;
+                            self.refresh_focus();
+                            self.status = Some("已启动".to_string());
+                        }
+                        Err(e) => {
+                            // 启动失败：移除 Placeholder，恢复到之前的状态。
+                            if matches!(self.tabs.get(relaunch_idx), Some(Tab::Placeholder { .. })) {
+                                self.tabs.remove(relaunch_idx);
+                                if self.current >= self.tabs.len() {
+                                    self.current = self.tabs.len().saturating_sub(1);
+                                }
+                            }
+                            self.status = Some(format!("启动失败: {e}"));
+                            self.refresh_focus();
+                        }
+                    }
+                } else {
+                    match self.apply_theme_to(result) {
+                        Ok(sess) => {
+                            self.tabs.push(Tab::Session(Box::new(sess)));
+                            self.current = self.tabs.len() - 1;
+                            self.term_focused = true;
+                            self.screen = Screen::Main;
+                            self.status = Some("已启动".to_string());
+                        }
+                        Err(e) => {
+                            self.status = Some(format!("启动失败: {e}"));
+                        }
+                    }
+                }
+            }
+            // 启动时恢复上次的会话：后台线程 spawn，避免阻塞首帧。
+            let pending = std::mem::take(&mut self.pending_restore);
+            if !pending.is_empty() {
+                let geom = terminal::term_grid_size(ui);
+                let (cols, rows) = geom.unwrap_or((80, 24));
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.spawn_rx = Some(rx);
+                self.restore_slots = (0..pending.len()).map(|_| None).collect();
+                for (save_i, p) in pending.into_iter().enumerate() {
+                    let title = p.title;
+                    let dir = p.dir;
+                    let cmd = p.cmd;
+                    let ctx = self.ctx.clone();
+                    let wake_ctx = ctx.clone();
+                    let tx = tx.clone();
+                    let history_lines = self.config.settings.history_lines;
+                    self.spawning.push((title.clone(), true, Some(save_i)));
+                    std::thread::spawn(move || {
+                        let result = session::spawn(
+                            &title, &dir, &cmd,
+                            cols as u16, rows as u16,
+                            history_lines,
+                            ctx,
+                        );
+                        // saved_index：恢复时按保存时的原序插入，保证页签顺序不因
+                        // 后台 spawn 完成先后而打乱。
+                        let _ = tx.send((result, true, Some(save_i)));
+                        // 恢复完成立即唤醒 UI，页签尽快出现（spawn 慢的页签不拖累
+                        // 其他页签应用，全部完成后统一追加）。
+                        wake_ctx.request_repaint();
+                    });
+                }
+            }
+            // 全部恢复 spawn 完成后（若尚无恢复任务则 skips 返回），按保存序一次性
+            // 追加到页签，再应用上次激活页签。避免逐条插入的越界/顺序错乱。
+            // 恢复的会话接在首页之后（tabs[0] 恒为首页，设置不再是页签）。
+if self.spawning.is_empty() && !self.restore_slots.is_empty() {
+                let slots = std::mem::take(&mut self.restore_slots);
+                let mut restored = 0usize;
+                for slot in slots {
+                    match slot {
+                        Some(Ok(sess)) => {
+                            self.tabs.push(Tab::Session(Box::new(sess)));
+                            restored += 1;
+                        }
+                        Some(Err(e)) => {
+                            self.status = Some(format!("启动失败: {e}"));
+                        }
+                        None => {}
+                    }
+                }
+                if restored > 0 {
+                    self.status = Some(format!("已恢复上次的 {restored} 个终端页签"));
+                }
+            }
+            // 应用上次激活页签。与恢复 spawn 解耦：上次停在首页（无会话）时也要
+            // 落位，故不挂在上面的 restore_slots 块里。
+            if self.spawning.is_empty() {
+                if let Some(active) = self.restore_active.take() {
+                    self.current = active.min(self.tabs.len() - 1);
+                    self.term_focused =
+                        matches!(self.tabs.get(self.current), Some(Tab::Session(_)));
+                }
+            }
+            if self.spawning.is_empty() {
+                self.spawn_rx = None;
+            }
+
+            match self.tabs.get(self.current) {
+                Some(Tab::Session(_)) => {
+                    // 记录本次终端真实网格尺寸（show_terminal 每帧同步进 grid_size，
+                    // 直接读，省去再查一次字体度量）：重开崩溃页签/切换启动命令时按它
+                    // spawn，避免 80x24 起步等首帧 resize 的错尺寸启动路径。
+                    self.last_term_size = {
+                        if let Some(Tab::Session(s)) = self.tabs.get(self.current) {
+                            s.grid_size
+                        } else {
+                            unreachable!()
+                        }
+                    };
+                    // 页签崩溃隔离：渲染闭包可能 panic（egui 绘制/term 越界等）。
+                    // catch_unwind 捕获后关闭该页签，整个软件继续运行。
+                    let dark = self.effective_dark();
+                    let gpu_accel = self.config.settings.gpu_accel;
+                    // 设置浮层/页签操作确认打开时终端不得抢焦点/吞键盘：
+                    // 前者输入框会打不了字，后者的 Esc/Enter 会被焦点锁吞掉。
+                    // 其他确认弹窗（删除项目/崩溃重开）保持原有焦点行为。
+                    let overlay_open = self.settings_open
+                        || matches!(
+                            self.confirm,
+                            Some(
+                                ConfirmDialog::TabOperation { .. }
+                                    | ConfirmDialog::CloseApp { .. }
+                                    | ConfirmDialog::RestartApp { .. },
+                            )
+                        );
+                    let mut term_focused_eff = self.term_focused && !overlay_open;
+                    let status = &mut self.status;
+                    let wheel = &self.wheel;
+                    let sess = match self.tabs.get_mut(self.current) {
+                        Some(Tab::Session(s)) => s,
+                        _ => unreachable!(),
+                    };
+                    let crashed = match std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            terminal::show_terminal(
+                                ui,
+                                sess,
+                                dark,
+                                status,
+                                &mut term_focused_eff,
+                                wheel,
+                                gpu_accel,
+                                &self.config.settings.blocked_keys,
+                            );
+                        }),
+                    ) {
+                        Ok(()) => None,
+                        Err(payload) => Some(
+                            payload
+                                .downcast_ref::<&str>()
+                                .map(|s| s.to_string())
+                                .or_else(|| payload.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "未知错误".to_string()),
+                        ),
+                    };
+                    if !overlay_open {
+                        self.term_focused = term_focused_eff;
+                    }
+                    if let Some(reason) = crashed {
+                        let idx = self.current;
+                        let (dir, title) = match self.tabs.get(idx) {
+                            Some(Tab::Session(s)) => (s.dir.clone(), s.title.clone()),
+                            _ => (String::new(), String::new()),
+                        };
+                        self.close_session(idx);
+                        self.confirm = Some(ConfirmDialog::RelaunchSession { dir, title, reason });
+                        self.status =
+                            Some("该终端页签发生崩溃，已隔离并关闭（其他页签不受影响）。".to_string());
+                    }
+                }
+                Some(Tab::Placeholder { title }) => {
+                    // 重启/切换命令期间：显示加载提示，不渲染终端。
+                    let title_clone = title.clone();
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(ui.available_height() * 0.3);
+                            ui.label(RichText::new("🔄 正在重启...").strong().size(20.0));
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("该页签（{title_clone}）正在后台重新启动，请稍候"))
+                                    .weak(),
+                            );
+                        });
+                    });
+                }
+                _ => {
+                    // 设置不再占着一整页（它是右下角浮层），首页照常画在底下：
+                    // 开着设置窗口时左栏的项目列表仍然能看、能选。
+                    self.home_ui(ui);
+                }
+            }
+        });
+
+        // 浮层两件套放在中央面板**之后**：它们要盖在内容（含终端）之上，且要
+        // 用到本帧的窗口坐标，所以放在这里、不放进任何面板。
+        self.settings_button(ui);
+        self.settings_window(ui);
+
+        self.input_dialog(ui);
+        self.confirm_dialog(ui);
+    }
+    fn logic_body(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 关闭软件：有运行中的页签时先确认，避免误关丢会话。
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed {
             let running = self.running_tab_count();
@@ -9590,310 +9963,6 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
         // 导致 Windows「鼠标悬停激活窗口」失效。等待输入的状态由页签空图标表达。
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("tab_bar").show(ui, |ui| self.tab_bar(ui));
-        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            // 待启动会话在此 spawn：中央面板布局已定，ui.available_size() 即终端真实
-            // 面积，按它算行列数启动，TUI 首帧即按最终尺寸画整屏页，无需 resize 纠正。
-            // spawn 移到后台线程：ConPTY 初始化 + 子进程创建会阻塞 UI 数百毫秒，
-            // 导致首帧卡死、点击/键盘事件全部丢失。
-            let pending = std::mem::take(&mut self.pending_launch);
-            let pending_rel = std::mem::take(&mut self.pending_relaunch);
-            let has_new_spawns = !pending.is_empty() || !pending_rel.is_empty();
-            if has_new_spawns {
-                let geom = terminal::term_grid_size(ui);
-                let (cols, rows) = geom.unwrap_or((80, 24));
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.spawn_rx = Some(rx);
-                let history_lines = self.config.settings.history_lines;
-                for p in pending {
-                    let title = p.title.clone();
-                    let ctx = self.ctx.clone();
-                    let wake_ctx = ctx.clone();
-                    let tx = tx.clone();
-                    self.spawning.push((title, false, None));
-                    std::thread::spawn(move || {
-                        let result = session::spawn(
-                            &p.title, &p.dir, &p.cmd,
-                            cols as u16, rows as u16,
-                            history_lines,
-                            ctx,
-                        );
-                        let _ = tx.send((result, false, None));
-                        // spawn 完成立即唤醒 UI 应用页签（恒定帧率下最多省掉
-                        // 一帧 ~100ms 的等待；恢复/重启路径行为一致）。
-                        wake_ctx.request_repaint();
-                    });
-                }
-                for p in pending_rel {
-                    let title = p.title.clone();
-                    let tab_idx = p.tab_index;
-                    // spawn 完成后唤醒 UI：占位页签不是前台终端，不唤醒的话新会话
-                    // 出现要等到下一帧恒定帧（最多 ~100ms），明显延迟。
-                    let ctx = self.ctx.clone();
-                    let wake_ctx = ctx.clone();
-                    let tx = tx.clone();
-                    self.spawning.push((title, false, Some(tab_idx)));
-                    std::thread::spawn(move || {
-                        let result = session::spawn(
-                            &p.title, &p.dir, &p.cmd,
-                            cols as u16, rows as u16,
-                            history_lines,
-                            ctx,
-                        );
-                        let _ = tx.send((result, false, Some(tab_idx)));
-                        wake_ctx.request_repaint();
-                    });
-                }
-                self.screen = Screen::Main;
-            }
-            // 轮询后台 spawn 结果：先收进临时列表，再逐条处理，避免 &rx 与 &mut self 借用冲突。
-            let mut spawn_results: Vec<SpawnResult> = Vec::new();
-            if let Some(rx) = &self.spawn_rx {
-                while let Ok(item) = rx.try_recv() {
-                    self.spawning.pop();
-                    spawn_results.push(item);
-                }
-            }
-            for (result, is_restore, saved_index) in spawn_results {
-                if is_restore {
-                    let themed = self.apply_theme_to(result);
-                    if let Some(idx) = saved_index
-                        && let Some(slot) = self.restore_slots.get_mut(idx)
-                    {
-                        *slot = Some(themed);
-                    }
-                } else if let Some(relaunch_idx) = saved_index {
-                    match self.apply_theme_to(result) {
-                        Ok(sess) => {
-                            // 优先按标题找到对应占位页签（重启期间用户可能拖拽重排
-                            // 导致 relaunch_idx 不再指向它），避免幽灵占位页签永驻。
-                            let idx = self
-                                .tabs
-                                .iter()
-                                .position(|t| {
-                                    matches!(t, Tab::Placeholder { title } if title == &sess.title)
-                                })
-                                .unwrap_or_else(|| {
-                                    relaunch_idx.min(self.tabs.len().saturating_sub(1))
-                                });
-                            // 如果目标位置是 Placeholder（重启/切换命令），直接替换；
-                            // 否则 insert（崩溃恢复等场景）。
-                            if matches!(self.tabs.get(idx), Some(Tab::Placeholder { .. })) {
-                                self.tabs[idx] = Tab::Session(Box::new(sess));
-                            } else {
-                                self.tabs.insert(idx, Tab::Session(Box::new(sess)));
-                            }
-                            self.current = idx;
-                            self.term_focused = true;
-                            self.screen = Screen::Main;
-                            self.refresh_focus();
-                            self.status = Some("已启动".to_string());
-                        }
-                        Err(e) => {
-                            // 启动失败：移除 Placeholder，恢复到之前的状态。
-                            if matches!(self.tabs.get(relaunch_idx), Some(Tab::Placeholder { .. })) {
-                                self.tabs.remove(relaunch_idx);
-                                if self.current >= self.tabs.len() {
-                                    self.current = self.tabs.len().saturating_sub(1);
-                                }
-                            }
-                            self.status = Some(format!("启动失败: {e}"));
-                            self.refresh_focus();
-                        }
-                    }
-                } else {
-                    match self.apply_theme_to(result) {
-                        Ok(sess) => {
-                            self.tabs.push(Tab::Session(Box::new(sess)));
-                            self.current = self.tabs.len() - 1;
-                            self.term_focused = true;
-                            self.screen = Screen::Main;
-                            self.status = Some("已启动".to_string());
-                        }
-                        Err(e) => {
-                            self.status = Some(format!("启动失败: {e}"));
-                        }
-                    }
-                }
-            }
-            // 启动时恢复上次的会话：后台线程 spawn，避免阻塞首帧。
-            let pending = std::mem::take(&mut self.pending_restore);
-            if !pending.is_empty() {
-                let geom = terminal::term_grid_size(ui);
-                let (cols, rows) = geom.unwrap_or((80, 24));
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.spawn_rx = Some(rx);
-                self.restore_slots = (0..pending.len()).map(|_| None).collect();
-                for (save_i, p) in pending.into_iter().enumerate() {
-                    let title = p.title;
-                    let dir = p.dir;
-                    let cmd = p.cmd;
-                    let ctx = self.ctx.clone();
-                    let wake_ctx = ctx.clone();
-                    let tx = tx.clone();
-                    let history_lines = self.config.settings.history_lines;
-                    self.spawning.push((title.clone(), true, Some(save_i)));
-                    std::thread::spawn(move || {
-                        let result = session::spawn(
-                            &title, &dir, &cmd,
-                            cols as u16, rows as u16,
-                            history_lines,
-                            ctx,
-                        );
-                        // saved_index：恢复时按保存时的原序插入，保证页签顺序不因
-                        // 后台 spawn 完成先后而打乱。
-                        let _ = tx.send((result, true, Some(save_i)));
-                        // 恢复完成立即唤醒 UI，页签尽快出现（spawn 慢的页签不拖累
-                        // 其他页签应用，全部完成后统一追加）。
-                        wake_ctx.request_repaint();
-                    });
-                }
-            }
-            // 全部恢复 spawn 完成后（若尚无恢复任务则 skips 返回），按保存序一次性
-            // 追加到页签，再应用上次激活页签。避免逐条插入的越界/顺序错乱。
-            // 恢复的会话接在首页之后（tabs[0] 恒为首页，设置不再是页签）。
-if self.spawning.is_empty() && !self.restore_slots.is_empty() {
-                let slots = std::mem::take(&mut self.restore_slots);
-                let mut restored = 0usize;
-                for slot in slots {
-                    match slot {
-                        Some(Ok(sess)) => {
-                            self.tabs.push(Tab::Session(Box::new(sess)));
-                            restored += 1;
-                        }
-                        Some(Err(e)) => {
-                            self.status = Some(format!("启动失败: {e}"));
-                        }
-                        None => {}
-                    }
-                }
-                if restored > 0 {
-                    self.status = Some(format!("已恢复上次的 {restored} 个终端页签"));
-                }
-            }
-            // 应用上次激活页签。与恢复 spawn 解耦：上次停在首页（无会话）时也要
-            // 落位，故不挂在上面的 restore_slots 块里。
-            if self.spawning.is_empty() {
-                if let Some(active) = self.restore_active.take() {
-                    self.current = active.min(self.tabs.len() - 1);
-                    self.term_focused =
-                        matches!(self.tabs.get(self.current), Some(Tab::Session(_)));
-                }
-            }
-            if self.spawning.is_empty() {
-                self.spawn_rx = None;
-            }
-
-            match self.tabs.get(self.current) {
-                Some(Tab::Session(_)) => {
-                    // 记录本次终端真实网格尺寸（show_terminal 每帧同步进 grid_size，
-                    // 直接读，省去再查一次字体度量）：重开崩溃页签/切换启动命令时按它
-                    // spawn，避免 80x24 起步等首帧 resize 的错尺寸启动路径。
-                    self.last_term_size = {
-                        if let Some(Tab::Session(s)) = self.tabs.get(self.current) {
-                            s.grid_size
-                        } else {
-                            unreachable!()
-                        }
-                    };
-                    // 页签崩溃隔离：渲染闭包可能 panic（egui 绘制/term 越界等）。
-                    // catch_unwind 捕获后关闭该页签，整个软件继续运行。
-                    let dark = self.effective_dark();
-                    let gpu_accel = self.config.settings.gpu_accel;
-                    // 设置浮层/页签操作确认打开时终端不得抢焦点/吞键盘：
-                    // 前者输入框会打不了字，后者的 Esc/Enter 会被焦点锁吞掉。
-                    // 其他确认弹窗（删除项目/崩溃重开）保持原有焦点行为。
-                    let overlay_open = self.settings_open
-                        || matches!(
-                            self.confirm,
-                            Some(
-                                ConfirmDialog::TabOperation { .. }
-                                    | ConfirmDialog::CloseApp { .. }
-                                    | ConfirmDialog::RestartApp { .. },
-                            )
-                        );
-                    let mut term_focused_eff = self.term_focused && !overlay_open;
-                    let status = &mut self.status;
-                    let wheel = &self.wheel;
-                    let sess = match self.tabs.get_mut(self.current) {
-                        Some(Tab::Session(s)) => s,
-                        _ => unreachable!(),
-                    };
-                    let crashed = match std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| {
-                            terminal::show_terminal(
-                                ui,
-                                sess,
-                                dark,
-                                status,
-                                &mut term_focused_eff,
-                                wheel,
-                                gpu_accel,
-                                &self.config.settings.blocked_keys,
-                            );
-                        }),
-                    ) {
-                        Ok(()) => None,
-                        Err(payload) => Some(
-                            payload
-                                .downcast_ref::<&str>()
-                                .map(|s| s.to_string())
-                                .or_else(|| payload.downcast_ref::<String>().cloned())
-                                .unwrap_or_else(|| "未知错误".to_string()),
-                        ),
-                    };
-                    if !overlay_open {
-                        self.term_focused = term_focused_eff;
-                    }
-                    if let Some(reason) = crashed {
-                        let idx = self.current;
-                        let (dir, title) = match self.tabs.get(idx) {
-                            Some(Tab::Session(s)) => (s.dir.clone(), s.title.clone()),
-                            _ => (String::new(), String::new()),
-                        };
-                        self.close_session(idx);
-                        self.confirm = Some(ConfirmDialog::RelaunchSession { dir, title, reason });
-                        self.status =
-                            Some("该终端页签发生崩溃，已隔离并关闭（其他页签不受影响）。".to_string());
-                    }
-                }
-                Some(Tab::Placeholder { title }) => {
-                    // 重启/切换命令期间：显示加载提示，不渲染终端。
-                    let title_clone = title.clone();
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(ui.available_height() * 0.3);
-                            ui.label(RichText::new("🔄 正在重启...").strong().size(20.0));
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!("该页签（{title_clone}）正在后台重新启动，请稍候"))
-                                    .weak(),
-                            );
-                        });
-                    });
-                }
-                _ => {
-                    // 设置不再占着一整页（它是右下角浮层），首页照常画在底下：
-                    // 开着设置窗口时左栏的项目列表仍然能看、能选。
-                    self.home_ui(ui);
-                }
-            }
-        });
-
-        // 浮层两件套放在中央面板**之后**：它们要盖在内容（含终端）之上，且要
-        // 用到本帧的窗口坐标，所以放在这里、不放进任何面板。
-        self.settings_button(ui);
-        self.settings_window(ui);
-
-        self.input_dialog(ui);
-        self.confirm_dialog(ui);
-    }
-}
-
-impl ClientApp {
     // ── 设置：右下角按钮 + 可关可拖的浮层窗口 ──────────────────────────────
     //
     // 旧版把设置做成页签栏里常驻的「⚙ 设置」页签（首页右边、不可关不可拖）。
