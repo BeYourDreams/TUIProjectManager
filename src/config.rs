@@ -234,6 +234,10 @@ pub struct Settings {
     /// 重置计时。合法范围 1..=1440（见 [`clamp_update_check_interval_minutes`]）。
     #[serde(default = "default_update_check_interval_minutes")]
     pub update_check_interval_minutes: u64,
+    /// 发现本软件有新版本时是否自动下载（无需手动点「⬇ 下载」）。默认开。
+    /// 只影响自动下载；「🔄 检查更新」仍可手动点，进度/取消/重启仍在设置页更新区。
+    #[serde(default = "default_true")]
+    pub auto_download_update: bool,
     /// 终端字形是否走共享纹理图集 + 顶点批渲染。默认关：逐格走 egui 排版，
     /// 不建图集/纹理/mesh，内存更低（设置页可随时切换）。
     #[serde(default)]
@@ -287,6 +291,7 @@ impl Default for Settings {
 
             done_quiet_ms: default_done_quiet_ms(),
             update_check_interval_minutes: default_update_check_interval_minutes(),
+            auto_download_update: true,
             gpu_accel: false,
             blocked_keys: default_blocked_keys(),
             settings_win_pos: None,
@@ -1116,6 +1121,19 @@ assert_eq!(d.base_url, "http://localhost:20128/v1");
         s.update_check_interval_minutes = 120;
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.update_check_interval_minutes, 120);
+    }
+
+    #[test]
+    fn auto_download_update_default_and_round_trip() {
+        assert!(Settings::default().auto_download_update);
+        let old: Settings = serde_json::from_str(r#"{"tui_commands":["nvim"]}"#).unwrap();
+        assert!(old.auto_download_update);
+        let json = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(json.contains("auto_download_update"), "要落盘才能在设置页调: {json}");
+        let mut s = Settings::default();
+        s.auto_download_update = false;
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!back.auto_download_update);
     }
 
     /// 每个测试一份独立临时目录

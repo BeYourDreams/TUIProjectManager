@@ -7158,6 +7158,29 @@ match self.config.settings.project_sort {
         };
 
         ui.label(RichText::new("🔄 自动检查更新").strong());
+        let mut auto_dl = self.config.settings.auto_download_update;
+        if ui
+            .checkbox(&mut auto_dl, "自动下载更新")
+            .on_hover_text(
+                "开：检查发现本软件有新版本时自动下载安装，无需手动点「⬇ 下载」。
+                 关：发现新版本只在状态栏/设置页提示，由你决定是否下载。
+                 下载进度、取消与重启按钮仍在设置页顶部更新区。",
+            )
+            .changed()
+        {
+            self.config.settings.auto_download_update = auto_dl;
+            self.save_config(if auto_dl {
+                "已开启自动下载更新".to_string()
+            } else {
+                "已关闭自动下载更新".to_string()
+            });
+            // 刚勾上时若已经发现了新版本，直接开工，不必等下一轮检查。
+            if auto_dl && !self.downloading && !self.update_done {
+                if let Some(tag) = self.update_latest.clone() {
+                    self.start_download(&tag);
+                }
+            }
+        }
         let mut buf = std::mem::take(&mut self.update_interval_edit);
         let mut commit_now = false;
         let (resp, minus, plus) = ui
@@ -9781,6 +9804,15 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
                 }
                 self.status = Some(msg);
                 self.update_latest = latest;
+                // 自动下载：发现新版本即开工，无需手动点「⬇ 下载」。
+                // 下载中 / 已装好待重启时不动，避免重启提示被覆盖或重复下载。
+                if self.config.settings.auto_download_update
+                    && !self.downloading
+                    && !self.update_done
+                    && let Some(tag) = self.update_latest.clone()
+                {
+                    self.start_download(&tag);
+                }
                 ctx.request_repaint();
             }
         }
