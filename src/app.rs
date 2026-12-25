@@ -6367,7 +6367,7 @@ let s = TAB_GAP;
                 .on_hover_text("复制整条状态栏消息到剪贴板")
                 .clicked()
             {
-                ui.ctx().copy_text(copy_snapshot.clone());
+                ui.ctx().copy_text(crate::session::replace_invisible_chars(&copy_snapshot));
                 ui.close();
             }
         });
@@ -6792,7 +6792,7 @@ match self.config.settings.project_sort {
                 .on_hover_text("把当前正在使用的 TUI 启动命令复制到剪贴板")
                 .clicked()
             {
-                self.ctx.copy_text(self.config.settings.tui_command.clone());
+                self.ctx.copy_text(crate::session::replace_invisible_chars(&self.config.settings.tui_command));
                 self.status = Some(format!(
                     "已复制启动命令: {}",
                     self.config.settings.tui_command
@@ -7533,7 +7533,7 @@ match self.config.settings.project_sort {
                     .on_hover_text("把此命令复制到系统剪贴板")
                     .clicked()
                 {
-                    self.ctx.copy_text(cmd.clone());
+                    self.ctx.copy_text(crate::session::replace_invisible_chars(&cmd));
                     self.status = Some(format!("已复制命令: {cmd}"));
                 }
             });
@@ -11166,6 +11166,8 @@ fn wheel_scrolls_even_when_active_tab_is_out_of_view() {
             pending_relaunch: Vec::new(),
             wheel: Default::default(),
             title_wheel_hit: false,
+            panic_streak_logic: 0,
+            panic_streak_ui: 0,
         }
     }
 }

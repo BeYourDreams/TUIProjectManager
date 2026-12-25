@@ -233,6 +233,7 @@ fn copy_selection(
             // 键盘协议回显的 `[13;5u`、`[57442;1:3u` 残片随选区进剪贴板，
             // 粘贴到外部应用时没有站内净化，复制时就整段替换为断词空格。
             let text = strip_ansi(&text);
+            let text = crate::session::replace_invisible_chars(&text);
             if text.trim().is_empty() {
                 return false;
             }
@@ -260,9 +261,20 @@ fn normalize_paste_newlines(s: &str, bracketed: bool) -> String {
 /// 另外清理「孤儿 CSI-u」残片：kitty 键盘协议按键码（如 Ctrl+Enter 的 `[13;5u`、
 /// 按键释放的 `[57442;1:3u`）经 ConPTY 回显/选区复制后不可见的 ESC 字节丢失，
 /// 剪贴板里只剩可见的 `[...u` 尾巴，粘贴时整段丢弃（含末尾被截断的 `[57442;1`）。
+/// 不可见/格式/控制字符（零宽、BOM、双向控制等）逐个替换为空格，不折叠原有空白。
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
+    let is_hs = |c: char| matches!(c, ' ' | '\t');
+    // 残片/转义序列原本占一个断词空格：吞掉紧跟的水平空白，只补一个空格还原断词。
+    let push_break = |out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+        while matches!(chars.peek(), Some(&c) if is_hs(c)) {
+            chars.next();
+        }
+        if !out.chars().last().is_some_and(char::is_whitespace) {
+            out.push(' ');
+        }
+    };
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             // ESC 后跟 [ → CSI 序列：参数字节 + 中间字节 + 终止字节
@@ -329,17 +341,10 @@ fn strip_ansi(s: &str) -> String {
                 for _ in 0..skip {
                     chars.next();
                 }
-                // 残片原本占据一个断词空格（如 `%{http_code}\n"[13;5u--max-time` 中
-                // `"` 与 `--max-time` 之间），直接删掉会把前后词粘在一起。补一个空格还原断词；
-                // 残片后紧跟的水平空白（空格/Tab，常为断词位置原有空白）一并吞掉，
-                // 保证整段残片最终只还原为一个空格（`Thinking...[残片] 当前` → `Thinking... 当前`）。
-                while matches!(chars.peek(), Some(' ' | '\t')) {
-                    chars.next();
-                }
-                if !out.chars().last().is_some_and(|c| c.is_whitespace()) {
-                    out.push(' ');
-                }
+                push_break(&mut out, &mut chars);
             }
+        } else if crate::session::is_invisible_char(c) {
+            out.push(' ');
         } else {
             out.push(c);
         }
@@ -1541,11 +1546,11 @@ if paste_file_paths(sess, &files, status) {
                         if alt_down || text.is_empty() {
                             continue;
                         }
-                        bytes_out.push(text.as_bytes().to_vec());
+                        bytes_out.push(crate::session::replace_invisible_chars(text).into_bytes());
                     }
                     egui::Event::Ime(ime) if owns_ime => match ime {
                         egui::ImeEvent::Commit(text) if !alt_down && !text.is_empty() => {
-                            bytes_out.push(text.as_bytes().to_vec());
+                            bytes_out.push(crate::session::replace_invisible_chars(text).into_bytes());
                         }
                         egui::ImeEvent::Preedit { text, .. } => {
                             preedit.clone_from(text);
@@ -2744,6 +2749,22 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("[123"), "[123");
         // 冒号分隔但无 u 结尾且后接其它字符 → 保留（避免误删子命令等）。
         assert_eq!(strip_ansi("a[1:2b"), "a[1:2b");
+    }
+
+    /// 粘贴/复制侧：不可见字符替换成空格，缩进与普通空白不折叠。
+    #[test]
+    fn paste_and_copy_replace_invisible_chars() {
+        // 用户实况：MCP 报错文本里夹着 CSI-u 残片，净化后段间一个空格。
+        assert_eq!(
+            strip_ansi("fetch: failed: MCP request timed out after 60000ms[13;5u[57442;1:3u   codegraphcontext: failed: MCP connection closed"),
+            "fetch: failed: MCP request timed out after 60000ms codegraphcontext: failed: MCP connection closed"
+        );
+        // 零宽/双向/BOM/控制符一律换成空格，不折叠原有空白。
+        assert_eq!(strip_ansi("a\u{200b}b\u{202e}c"), "a b c");
+        assert_eq!(strip_ansi("a\u{feff}b\x07c"), "a b c");
+        assert_eq!(strip_ansi("    fn main() {\r\n\tlet x = 1;\n}"), "    fn main() {\r\n\tlet x = 1;\n}");
+        // 转义序列本身不留杂字，也不会凭空补空格。
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0mtext"), "redtext");
     }
 
     /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片替换为断词空格，

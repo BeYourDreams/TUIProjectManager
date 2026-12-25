@@ -410,7 +410,7 @@ impl EventListener for SessionListener {
         // 处理 DA 握手，宿主无需代答。应答权统一归 reply_to_queries。
         if let Event::ClipboardStore(_, text) = &event {
             // opencode 等 TUI 的 OSC 52 复制：直接写系统剪贴板。egui Context 线程安全。
-            self.ctx.copy_text(text.clone());
+            self.ctx.copy_text(replace_invisible_chars(text));
         }
         // 后台会话不唤醒 UI：画面反正不可见，切回该页签的那一帧自然会重绘；
         // 页签标题/活动点由基线轮询更新。解析照常（管道不能停读）。
@@ -640,15 +640,45 @@ fn parse_prog_body(body: &[u8]) -> Option<u8> {
     state
 }
 
-/// 去掉 PTY 输出字节流中的孤儿 CSI-u 残片（kitty 键盘协议回显时
-/// ESC 前缀被 ConPTY 吞掉，只剩 `[13;5u`、`[57442;1:3u` 等可见文本）。
-/// 不影响真正的 ESC 转义序列；只处理无 ESC 前缀的 `[数字;数字u` 残片。
-/// 替换规则与 `strip_ansi` 的孤儿逻辑一致：每个连续残片段替换为
-/// 单个空格（残片后已有空白则吞掉多余空白）。
-/// 结果覆盖写入调用方缓冲（reader 每块复用同一份，避免每块新分配；不清空就会
-/// 逐块累积，历史字节被反复重解析/重应答 → 子进程收到无穷多条重复应答）。
+/// 不可见/格式/控制字符：显示宽度 0 或带控制语义，混进剪贴板/终端输出后
+/// 会让粘贴侧光标偏移、字被吃掉或复制带回杂字符。保留 \t \r \n 与常规空白。
+pub fn is_invisible_char(c: char) -> bool {
+    let cp = c as u32;
+    let ctrl = (cp <= 0x1f || (0x7f..=0x9f).contains(&cp))
+        && !matches!(c, '\t' | '\r' | '\n');
+    ctrl
+        || matches!(cp,
+            0x00ad | 0x034f | 0x061c
+            | 0x200b..=0x200f
+            | 0x202a..=0x202e
+            | 0x2060..=0x206f
+            | 0xfe00..=0xfe0f | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0xe0000..=0xe007f
+            | 0xe0100..=0xe01ef)
+}
+
+/// 把不可见字符逐个替换成空格（1:1，不折叠原有空白）。
+pub fn replace_invisible_chars(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_invisible_char(c) { ' ' } else { c })
+        .collect()
+}
+
+/// 清理 PTY 输出中的「不可见字节」：孤儿 CSI-u 残片（kitty 键盘协议回显时
+/// ESC 前缀被 ConPTY 吞掉，只剩 `[13;5u`、`[57442;1:3u` 等可见文本）与
+/// 零宽/格式/控制字符，统一替换为单个空格（紧邻空白不重复补）。
+/// 真正的 ESC 转义序列原样保留（颜色/光标移动必须留给 VT parser）。
+/// 结果覆盖写入调用方缓冲（reader 每块复用同一份，不清空就会逐块累积，
+/// 历史字节被反复重解析/重应答 → 子进程收到无穷多条重复应答）。
 fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
     out.clear();
+    let is_hs = |b: u8| matches!(b, b' ' | b'\t');
+    let push_space = |out: &mut Vec<u8>| {
+        if !out.last().is_some_and(|&c| is_hs(c) || c == b'\n') {
+            out.push(b' ');
+        }
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -707,7 +737,6 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
                     n += 1;
                     seps += 1;
                 } else if pb == b'u' && n > 0 {
-                    // 完整孤儿 `[数字;数字:数字u`
                     j += 1; // 包含 u
                     break;
                 } else {
@@ -726,18 +755,55 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
                 i += 1;
             } else {
                 i += skip;
-                // 吞掉残片后紧跟的空白（断词位置原有空白）
-                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                while i < bytes.len() && is_hs(bytes[i]) {
                     i += 1;
                 }
-                // 补一个空格还原断词，但不重复（前一字符已是空白则跳过）
-                if !out.last().is_some_and(|&c| c == b' ' || c == b'\t' || c == b'\n') {
-                    out.push(b' ');
+                push_space(out);
+            }
+        } else if b < 0x80 {
+            if is_invisible_char(b as char) {
+                i += 1;
+                while i < bytes.len() && is_hs(bytes[i]) {
+                    i += 1;
                 }
+                push_space(out);
+            } else {
+                out.push(b);
+                i += 1;
             }
         } else {
-            out.push(b);
-            i += 1;
+            // 多字节 UTF-8：只替换完整且不可见的字符；跨块截断的字节原样留
+            // 给 VT parser（它自己处理跨块 UTF-8 拼合）。
+            // 取该起始字节对应的完整 UTF-8 字符长度；不完整则原样透传。
+            let char_len = match b {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 0,
+            };
+            if char_len == 0 || i + char_len > bytes.len() {
+                out.push(b);
+                i += 1;
+                continue;
+            }
+            let end = i + char_len;
+            let ch = std::str::from_utf8(&bytes[i..end]).ok().and_then(|s| s.chars().next());
+            if let Some(c) = ch {
+                let len = c.len_utf8();
+                if is_invisible_char(c) {
+                    i += len;
+                    while i < bytes.len() && is_hs(bytes[i]) {
+                        i += 1;
+                    }
+                    push_space(out);
+                } else {
+                    out.extend_from_slice(&bytes[i..i + len]);
+                    i += len;
+                }
+            } else {
+                out.push(b);
+                i += 1;
+            }
         }
     }
 }
@@ -754,9 +820,7 @@ fn strip_orphan_csi_u_bytes(bytes: &[u8]) -> Vec<u8> {
 /// U+202A 双向嵌入符）以及 NUL 字节，避免 CreateProcessW 因非法字符失败。
 fn sanitize(s: &str) -> String {
     s.chars()
-        .filter(|c| {
-            !matches!(*c, '\0' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        .filter(|&c| !is_invisible_char(c))
         .collect()
 }
 
@@ -2136,6 +2200,31 @@ assert_eq!(got, vec![(0, 'A'), (1, 'B'), (2, 'C')], "vline0 必须是首行");
         assert_eq!(strip_orphan_csi_u_bytes(b"[123"), b"[123");
         // 冒号分隔但无 u 结尾且后接其它字符 → 保留。
         assert_eq!(strip_orphan_csi_u_bytes(b"a[1:2b"), b"a[1:2b");
+    }
+
+    /// 不可见字符一律换成等宽空格（1:1，不折叠原有空白/缩进）：
+    /// 零宽、BOM、双向控制、软连字符、C0/C1 控制符、变体选择器、标签字符。
+    #[test]
+    fn invisible_chars_become_spaces() {
+        assert_eq!(replace_invisible_chars("a\u{200b}b\u{202e}c\u{feff}d"), "a b c d");
+        assert_eq!(replace_invisible_chars("a\u{00ad}b\u{fe0f}c\u{e0001}d"), "a b c d");
+        assert_eq!(replace_invisible_chars("a\x00b\x07c\u{85}d"), "a b c d");
+        // 代码缩进/换行/制表符原样保留。
+        assert_eq!(replace_invisible_chars("    fn main() {\r\n\tlet x = 1;\n}"), "    fn main() {\r\n\tlet x = 1;\n}");
+    }
+
+    /// PTY 输出侧：不可见 UTF-8/控制字节统一替换成空格，不折叠空白；
+    /// 真正的 ESC 序列原样留给 VT parser。
+    #[test]
+    fn strip_orphan_csi_u_bytes_replaces_invisible_utf8() {
+        assert_eq!(strip_orphan_csi_u_bytes("a\u{200b}b".as_bytes()), b"a b");
+        assert_eq!(strip_orphan_csi_u_bytes("a\u{202a}b\u{2066}c".as_bytes()), b"a b c");
+        assert_eq!(strip_orphan_csi_u_bytes("x\u{feff}\u{200b}y".as_bytes()), b"x y");
+        assert_eq!(strip_orphan_csi_u_bytes(b"a\x00b\x07c"), b"a b c");
+        assert_eq!(strip_orphan_csi_u_bytes("    fn main() {\r\n\tlet x = 1;\n}".as_bytes()),
+                   "    fn main() {\r\n\tlet x = 1;\n}".as_bytes());
+        assert_eq!(strip_orphan_csi_u_bytes(b"\x1b[31mred\x1b[0m[13;5u"),
+                   b"\x1b[31mred\x1b[0m ");
     }
 
     /// 上游 bug（已在 vendor 版修复）回归：不经 strip 的 push 洪水在第 4096 次
