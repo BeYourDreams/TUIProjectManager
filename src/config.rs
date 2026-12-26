@@ -234,7 +234,8 @@ pub struct Settings {
     /// 重置计时。合法范围 1..=1440（见 [`clamp_update_check_interval_minutes`]）。
     #[serde(default = "default_update_check_interval_minutes")]
     pub update_check_interval_minutes: u64,
-    /// 发现本软件有新版本时是否自动下载（无需手动点「⬇ 下载」）。默认开。
+    /// 发现本软件或 pi / opencode 有新版本（或未安装）时是否自动下载安装。
+    /// 默认开，无需手动点「⬇ 下载 / ⬇ 安装」。
     /// 只影响自动下载；「🔄 检查更新」仍可手动点，进度/取消/重启仍在设置页更新区。
     #[serde(default = "default_true")]
     pub auto_download_update: bool,

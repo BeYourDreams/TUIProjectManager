@@ -4338,6 +4338,49 @@ fn strip_geom_for_frame(
         self.check_tool_updates();
     }
 
+    /// 「自动下载更新」开关打开时，把已探到的待下载项立即开工：
+    /// 本软件的新版本 + pi / opencode 的新版本或未安装项。
+    /// 正在下载 / 已装好待重启的项不动，避免重复起线程或覆盖重启提示。
+    fn auto_start_pending_updates(&mut self) {
+        if !self.config.settings.auto_download_update {
+            return;
+        }
+        if !self.downloading && !self.update_done && let Some(tag) = self.update_latest.clone() {
+            self.start_download(&tag);
+        }
+        for idx in 0..TOOL_SPECS.len() {
+            self.auto_start_tool_download(idx);
+        }
+    }
+
+    /// 单个工具的自动下载判定：与 `tool_entry_button_ui` 使用同一套
+    /// [`tool_entry_kind`]，只有真的给出下载入口时才自动点下去。
+    /// `missing` 且 `fresh_dir` 可用时自动安装到本软件目录（等价于点
+    /// 「⬇ 安装 pi」）；已装在别处但本软件目录没有时则不自动另装一份，
+    /// 避免未经用户同意就往软件目录塞 60MB+ 的副本。
+    fn auto_start_tool_download(&mut self, idx: usize) {
+        if !self.config.settings.auto_download_update || self.tools[idx].downloading {
+            return;
+        }
+        let spec = &TOOL_SPECS[idx];
+        let t = &self.tools[idx];
+        let fresh_dir = fresh_tool_dir(spec);
+        let fresh_present = fresh_dir
+            .as_ref()
+            .is_some_and(|d| d.join(spec.exe_name).is_file());
+        let kind = tool_entry_kind(
+            t.latest.is_some() && !t.missing,
+            t.missing,
+            fresh_present,
+            fresh_dir.as_ref().is_some_and(|d| !d.as_os_str().is_empty()),
+        );
+        match kind {
+            ToolEntryKind::Update => self.start_tool_download(idx, false),
+            ToolEntryKind::InstallFresh if t.missing => self.start_tool_download(idx, true),
+            ToolEntryKind::InstallFresh | ToolEntryKind::None => {}
+        }
+    }
+
     /// 检查 pi / opencode 的新版本（与自更新同一套多源逐个探查）。
     /// 一个后台线程里按 TOOL_SPECS 顺序串行跑：每个都是「先成功先得」，正常
     /// 1~2 秒一个，串行比各起一个线程更温和（启动检查不再瞬时拉起 24 个 curl）。
@@ -7162,9 +7205,9 @@ match self.config.settings.project_sort {
         if ui
             .checkbox(&mut auto_dl, "自动下载更新")
             .on_hover_text(
-                "开：检查发现本软件有新版本时自动下载安装，无需手动点「⬇ 下载」。
+                "开：检查发现本软件 / pi / opencode 有新版本（或未安装）时自动下载安装，无需手动点「⬇ 下载 / ⬇ 安装」。
                  关：发现新版本只在状态栏/设置页提示，由你决定是否下载。
-                 下载进度、取消与重启按钮仍在设置页顶部更新区。",
+                 下载进度与取消按钮仍在设置页顶部更新区。",
             )
             .changed()
         {
@@ -7174,11 +7217,9 @@ match self.config.settings.project_sort {
             } else {
                 "已关闭自动下载更新".to_string()
             });
-            // 刚勾上时若已经发现了新版本，直接开工，不必等下一轮检查。
-            if auto_dl && !self.downloading && !self.update_done {
-                if let Some(tag) = self.update_latest.clone() {
-                    self.start_download(&tag);
-                }
+            // 刚勾上时若已经发现了新版本 / 未安装的工具，直接开工，不必等下一轮检查。
+            if auto_dl {
+                self.auto_start_pending_updates();
             }
         }
         let mut buf = std::mem::take(&mut self.update_interval_edit);
@@ -9806,13 +9847,7 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
                 self.update_latest = latest;
                 // 自动下载：发现新版本即开工，无需手动点「⬇ 下载」。
                 // 下载中 / 已装好待重启时不动，避免重启提示被覆盖或重复下载。
-                if self.config.settings.auto_download_update
-                    && !self.downloading
-                    && !self.update_done
-                    && let Some(tag) = self.update_latest.clone()
-                {
-                    self.start_download(&tag);
-                }
+                self.auto_start_pending_updates();
                 ctx.request_repaint();
             }
         }
@@ -9844,6 +9879,7 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
             }
             match ev {
                 ToolEvent::Checked { local, latest, install_dir, missing } => {
+                    let auto_install = self.config.settings.auto_download_update;
                     // 本地版本认不出时以「我们刚装上的 tag」兜底。
                     let local = local_version_with_floor(
                         &local,
@@ -9884,11 +9920,17 @@ let app_fg = crate::app_is_foreground(self.titlebar_hwnd, ctx.input(|i| i.focuse
                         // 找到新版本才占用状态栏（已是最新时保持现状，不扰民）。
                         if let Some(tag) = latest {
                             self.status = Some(format!(
-                                "发现 {} 新版本 {tag}（当前 {}），点击状态栏按钮下载",
+                                "发现 {} 新版本 {tag}（当前 {}），{}",
                                 TOOL_SPECS[idx].label,
-                                if local.is_empty() { "未知".to_string() } else { local }
+                                if local.is_empty() { "未知".to_string() } else { local },
+                                if auto_install { "正在自动下载…" } else { "点击状态栏按钮下载" }
                             ));
                         }
+                    }
+                    // 自动下载：pi / opencode 发现新版本或本机未安装时立刻开工，
+                    // 与「自动下载更新」开关对本软件的行为保持一致。
+                    if auto_install {
+                        self.auto_start_tool_download(idx);
                     }
                 }
                 ToolEvent::Status(msg) => {
@@ -11233,11 +11275,26 @@ mod update_tests {
         is_plausible_tag, parse_release_list, parse_tag, download_tool_archive,
         parse_version_token, pick_release_tag_with_assets, pick_tool_assets, purge_other_shards,
         shard_fp, sync_tree, tag_probes, tar_bin, tool_asset_names, tool_exe_candidates,
-        tool_fresh_dir_in,
+        tool_fresh_dir_in, tool_entry_kind, ToolEntryKind as K,
         version_newer, win_arch, AssetTable, ClientApp, Probe, ProbeKind, ReleaseEntry, ToolErr,
         GH_MIRRORS, TOOL_SPECS,
     };
     use std::path::PathBuf;
+
+    /// 自动下载 pi / opencode 必须复用按钮那套判定：有新版 → 更新现在跑的那份；
+    /// 本机未安装 → 自动装到本软件目录；已装且已是最新 → 不重复下载。
+    #[test]
+    fn auto_tool_download_follows_entry_kind() {
+        // 有新版：无论是否装在本软件目录，都升级当前那份
+        assert_eq!(tool_entry_kind(true, false, true, true), K::Update);
+        assert_eq!(tool_entry_kind(true, false, false, true), K::Update);
+        // 未安装：自动装到本软件目录
+        assert_eq!(tool_entry_kind(false, true, false, true), K::InstallFresh);
+        // 已是最新且本软件目录里有：不动
+        assert_eq!(tool_entry_kind(false, false, true, true), K::None);
+        // 装在别处且已是最新：自动下载不额外另装一份（只有手动按钮才给这个入口）
+        assert_eq!(tool_entry_kind(false, false, false, true), K::InstallFresh);
+    }
 
     /// 临时探针：跑真实网络下的完整工具下载管线，定位「下载失败」到底断在哪一环。
     #[test]
