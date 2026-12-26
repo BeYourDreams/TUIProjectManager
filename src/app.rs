@@ -249,6 +249,7 @@ enum TabAction {
     CloseRight(usize),
     OpenDir(usize),
     OpenVSCode(usize),
+    Duplicate(usize),
     SwitchCommand(usize, String),
     Restart(usize),
 }
@@ -5939,8 +5940,17 @@ let icon = tab_icon_from_snap(
                             actions.push(TabAction::Activate(i));
                         }
                     }
-                    // 右键页签弹出菜单：打开目录 / 在 VSCode 打开（整块右键都响应）。
+                    // 右键页签弹出菜单：复制页签 / 打开目录 / 在 VSCode 打开
+                    // （整块右键都响应）。
                     resp.context_menu(|ui| {
+                        if ui
+                            .button("📋 复制页签")
+                            .on_hover_text("用相同的目录与启动命令再开一个独立页签")
+                            .clicked()
+                        {
+                            actions.push(TabAction::Duplicate(i));
+                            ui.close();
+                        }
                         if ui
                             .button("📂 打开目录")
                             .on_hover_text("在资源管理器中打开该会话目录")
@@ -6195,10 +6205,53 @@ let s = TAB_GAP;
                         }
                     }
                 }
+                TabAction::Duplicate(i) => self.duplicate_tab(i),
                 TabAction::SwitchCommand(i, cmd) => self.request_tab_op(TabOp::SwitchCommand(cmd), i),
                 TabAction::Restart(i) => self.request_tab_op(TabOp::Restart, i),
             }
         }
+    }
+
+    /// 复制页签：用同一目录与同一启动命令再开一个独立会话（不复制原会话内容/进程）。
+    /// 标题加「(2)」「(3)」后缀区分，避免同名页签在重启/关闭确认时按标题互相认错；
+    /// 新页签插在原页签右侧，并沿用 pending_relaunch 的异步 spawn 路径（按精确终端尺寸启动）。
+    fn duplicate_tab(&mut self, idx: usize) {
+        if idx == 0 || idx >= self.tabs.len() {
+            return;
+        }
+        let Some(Tab::Session(s)) = self.tabs.get(idx) else { return };
+        let dir = s.dir.clone();
+        let cmd = s.cmd.clone();
+        let base_title = s.title.clone();
+        if !Path::new(&dir).is_dir() {
+            self.status = Some(format!("目录不存在，无法复制页签: {dir}"));
+            return;
+        }
+        let mut n = 2;
+        let mut title = format!("{base_title} ({n})");
+        while self.tabs.iter().any(|t| match t {
+            Tab::Session(s) => s.title == title,
+            Tab::Placeholder { title: t } => t == &title,
+            Tab::Home => false,
+        }) {
+            n += 1;
+            title = format!("{base_title} ({n})");
+        }
+        let insert_at = (idx + 1).min(self.tabs.len());
+        self.tabs.insert(insert_at, Tab::Placeholder { title: title.clone() });
+        self.current = insert_at;
+        self.term_focused = true;
+        self.refresh_focus();
+        // 走 pending_relaunch（带 tab_index）：这样即使复制期间用户在别的页签上
+        // 又触发了重启/切换命令，新会话也能按标题精确填回自己那块 Placeholder，
+        // 不会被普通 pending_launch 的 push 顶到末尾、留下幽灵占位页签。
+        self.pending_relaunch.push(PendingRelaunch {
+            tab_index: insert_at,
+            title,
+            dir,
+            cmd,
+        });
+        self.status = Some("正在复制页签...".to_string());
     }
 
     fn restart_tab(&mut self, idx: usize) {
