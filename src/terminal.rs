@@ -258,98 +258,12 @@ fn normalize_paste_newlines(s: &str, bracketed: bool) -> String {
 
 /// 去掉文本中的 ANSI 转义序列（CSI/OSC/ESC 等），防止粘贴时把终端控制码当字面文本插入。
 /// 过滤模式：ESC 后跟 [ 或 ] 或单个字符的序列（如 ESCc、ESC(M 等）。
-/// 另外清理「孤儿 CSI-u」残片：kitty 键盘协议按键码（如 Ctrl+Enter 的 `[13;5u`、
-/// 按键释放的 `[57442;1:3u`）经 ConPTY 回显/选区复制后不可见的 ESC 字节丢失，
-/// 剪贴板里只剩可见的 `[...u` 尾巴，粘贴时整段丢弃（含末尾被截断的 `[57442;1`）。
-/// 不可见/格式/控制字符（零宽、BOM、双向控制等）逐个替换为空格，不折叠原有空白。
+/// 另外把「孤儿 CSI-u 残片」（kitty 键盘协议按键码，如 Ctrl+Enter 的 `[13;5u`、
+/// 按键释放的 `[57442;1:3u`，ESC 丢失后只剩可见尾巴）与不可见/格式/控制字符
+/// 按 1:1 逐字符换成空格，与 PTY 输出侧 `replace_csi_u_residue_bytes_into` 同规则：
+/// 显示宽度与列位置严格一致，复制/粘贴不会光标错位；缩进与普通空白不折叠。
 fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    let is_hs = |c: char| matches!(c, ' ' | '\t');
-    // 残片/转义序列原本占一个断词空格：吞掉紧跟的水平空白，只补一个空格还原断词。
-    let push_break = |out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-        while matches!(chars.peek(), Some(&c) if is_hs(c)) {
-            chars.next();
-        }
-        if !out.chars().last().is_some_and(char::is_whitespace) {
-            out.push(' ');
-        }
-    };
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            // ESC 后跟 [ → CSI 序列：参数字节 + 中间字节 + 终止字节
-            if chars.peek() == Some(&'[') {
-                chars.next(); // consume '['
-                // 跳过参数字节（0x30..=0x3F）和中间字节（0x20..=0x2F）
-                while chars.peek().is_some_and(|&b| matches!(b, '\x20'..='\x2f' | '\x30'..='\x3f')) {
-                    chars.next();
-                }
-                // 终止字节（0x40..=0x7E）
-                if chars.peek().is_some_and(|&b| matches!(b, '\x40'..='\x7e')) {
-                    chars.next();
-                }
-            } else if chars.peek() == Some(&']') {
-                // OSC 序列：ESC ] ... BEL 或 ESC \
-                chars.next();
-                while let Some(c2) = chars.next() {
-                    if c2 == '\x07' { break; }
-                    if c2 == '\x1b' && chars.peek() == Some(&'\\') {
-                        chars.next();
-                        break;
-                    }
-                }
-            } else if let Some(&next) = chars.peek() {
-                // 其他 ESC 序列（如 ESC c、ESC(M）：跳过下一个字符
-                if next != '[' && next != ']' {
-                    chars.next();
-                }
-            }
-        } else if c == '[' {
-            // 孤儿 CSI-u 残片：`[` 后是纯参数（数字 ; :）且以 `u` 结尾 → 整段丢弃；
-            // 末尾被截断的 `[57442;1`（有 ; : 分隔但 u 丢失）也丢弃。
-            // 其余 `[` 开头的普通文本（"[abc"、"[0]"、"[123"）原样保留。
-            let mut probe = chars.clone();
-            let mut n = 0usize; // 已扫过的参数字符数
-            let mut seps = 0usize; // ; 或 : 的个数
-            let mut drop_u = 0usize; // 完整 `[...u` 时要丢弃的字符数（含 u）
-            while let Some(&p) = probe.peek() {
-                if p.is_ascii_digit() {
-                    probe.next();
-                    n += 1;
-                } else if p == ';' || p == ':' {
-                    probe.next();
-                    n += 1;
-                    seps += 1;
-                } else if p == 'u' && n > 0 {
-                    probe.next();
-                    drop_u = n + 1;
-                    break;
-                } else {
-                    break;
-                }
-            }
-            let skip = if drop_u > 0 {
-                drop_u
-            } else if n > 0 && seps > 0 && probe.peek().is_none() {
-                n // 末尾截断的多参数残片
-            } else {
-                0
-            };
-            if skip == 0 {
-                out.push('[');
-            } else {
-                for _ in 0..skip {
-                    chars.next();
-                }
-                push_break(&mut out, &mut chars);
-            }
-        } else if crate::session::is_invisible_char(c) {
-            out.push(' ');
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    crate::session::sanitize_clipboard_text(s)
 }
 
 /// 从剪贴板读文件绝对路径列表（CF_HDROP，资源管理器 Ctrl+C 复制/剪切的文件）。
@@ -1546,11 +1460,11 @@ if paste_file_paths(sess, &files, status) {
                         if alt_down || text.is_empty() {
                             continue;
                         }
-                        bytes_out.push(crate::session::replace_invisible_chars(text).into_bytes());
+                        bytes_out.push(crate::session::sanitize_clipboard_text(text).into_bytes());
                     }
                     egui::Event::Ime(ime) if owns_ime => match ime {
                         egui::ImeEvent::Commit(text) if !alt_down && !text.is_empty() => {
-                            bytes_out.push(crate::session::replace_invisible_chars(text).into_bytes());
+                            bytes_out.push(crate::session::sanitize_clipboard_text(text).into_bytes());
                         }
                         egui::ImeEvent::Preedit { text, .. } => {
                             preedit.clone_from(text);
@@ -2724,25 +2638,25 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(key_bytes(egui::Key::A, true, true, false), Some(b"\x1b\x01".to_vec()));
     }
 
-    /// 孤儿 CSI-u 残片：kitty 键码经 ConPTY 回显后 ESC 丢失，只剩可见尾巴，粘贴时
-    /// 必须整段丢弃；残片原本占据一个断词空格，丢弃时补一个空格还原（紧邻空白不补）。
+    /// 孤儿 CSI-u 残片：kitty 键码经 ConPTY 回显后 ESC 丢失，只剩可见尾巴，
+    /// 按 1:1 逐字符换成空格（长度不变，屏幕所见与粘贴文本列宽一致）。
     /// 普通 `[` 开头文本（"[abc"、"[0]"、数组字面量等）不受影响。
     #[test]
     fn strip_ansi_removes_orphan_csi_u() {
-        // 用户报告的实况：多段 Ctrl+Enter 与释放事件残片，连续残片只补一个空格。
-        assert_eq!(
-            strip_ansi("[13;5u[57442;1:3u[13;5u[57442;1:3u[13;5u[57442;1"),
-            " "
-        );
-        // 单个完整残片 + 前后正常文本：残片位置补空格断词。
-        assert_eq!(strip_ansi("a[13;5ub"), "a b");
-        assert_eq!(strip_ansi("x[57442;1:3uy"), "x y");
-        // 末尾被截断的 `[57442;1`（; 分隔但 u 丢失）也丢弃并补空格。
-        assert_eq!(strip_ansi("ok[123;45"), "ok ");
-        // 残片后紧邻已有空格时不重复补（`Thinking...` 实况）。
-        assert_eq!(strip_ansi("T[13;5u[57442;1:3u X"), "T X");
+        // 用户报告的实况：多段 Ctrl+Enter 与释放事件残片，逐字符等宽替换。
+        let raw = "[13;5u[57442;1:3u[13;5u[57442;1:3u[13;5u[57442;1";
+        let out = strip_ansi(raw);
+        assert_eq!(out.len(), raw.len());
+        assert!(out.chars().all(|c| c == ' '));
+        // 单个完整残片 + 前后正常文本：原位置换成等长空格，不吞周围字符。
+        assert_eq!(strip_ansi("a[13;5ub"), "a      b");
+        assert_eq!(strip_ansi("x[57442;1:3uy"), "x           y");
+        // 末尾被截断的 `[57442;1`（; 分隔但 u 丢失）也按长度替换。
+        assert_eq!(strip_ansi("ok[123;45"), "ok       ");
+        // 残片后紧邻已有空格时原样保留（不折叠）。
+        assert_eq!(strip_ansi("T[13;5u[57442;1:3u X"), "T                  X");
         // 与 ESC 前缀序列混合时同样干净。
-        assert_eq!(strip_ansi("\x1b[200~[13;5u\x1b[201~"), " ");
+        assert_eq!(strip_ansi("\x1b[200~[13;5u\x1b[201~"), "      ");
         // 普通文本不受影响：无分隔符的 `[123`、非数字开头的 `[abc`、`[0]`。
         assert_eq!(strip_ansi("arr[0] = [1, 2]"), "arr[0] = [1, 2]");
         assert_eq!(strip_ansi("[abc]"), "[abc]");
@@ -2751,14 +2665,14 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("a[1:2b"), "a[1:2b");
     }
 
-    /// 粘贴/复制侧：不可见字符替换成空格，缩进与普通空白不折叠。
+    /// 粘贴/复制侧：孤片和不可见字符按 1:1 换成空格，缩进与普通空白不折叠。
     #[test]
     fn paste_and_copy_replace_invisible_chars() {
-        // 用户实况：MCP 报错文本里夹着 CSI-u 残片，净化后段间一个空格。
-        assert_eq!(
-            strip_ansi("fetch: failed: MCP request timed out after 60000ms[13;5u[57442;1:3u   codegraphcontext: failed: MCP connection closed"),
-            "fetch: failed: MCP request timed out after 60000ms codegraphcontext: failed: MCP connection closed"
-        );
+        // 用户实况：MCP 报错文本里夹着 CSI-u 残片，逐字符等宽替换。
+        let raw = "fetch: failed: MCP request timed out after 60000ms[13;5u[57442;1:3u   codegraphcontext: failed: MCP connection closed";
+        let out = strip_ansi(raw);
+        assert_eq!(out.len(), raw.len());
+        assert_eq!(out, "fetch: failed: MCP request timed out after 60000ms                    codegraphcontext: failed: MCP connection closed");
         // 零宽/双向/BOM/控制符一律换成空格，不折叠原有空白。
         assert_eq!(strip_ansi("a\u{200b}b\u{202e}c"), "a b c");
         assert_eq!(strip_ansi("a\u{feff}b\x07c"), "a b c");
@@ -2767,7 +2681,7 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0mtext"), "redtext");
     }
 
-    /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片替换为断词空格，
+    /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片按原长度换成空格，
     /// normalize_paste_newlines 只归一换行、保留代码缩进与对齐空格。
     #[test]
     fn caret_candidate_prefers_small_inverse_run() {
@@ -2793,13 +2707,13 @@ let term = Arc::new(RwLock::new(Term::new(
 
     #[test]
     fn paste_keeps_indent_and_normalizes_newlines() {
-        // 残片整段只还原一个空格。
-        assert_eq!(strip_ansi("[13;5u[57442;1:3u T"), " T");
-        assert_eq!(strip_ansi("a   b[13;5u c"), "a   b c");
-        assert_eq!(strip_ansi("x[13;5u[57442;1:3uy"), "x y");
+        // 残片按原长度换成空格。
+        assert_eq!(strip_ansi("[13;5u[57442;1:3u T"), "                  T");
+        assert_eq!(strip_ansi("a   b[13;5u c"), "a   b       c");
+        assert_eq!(strip_ansi("x[13;5u[57442;1:3uy"), "x                 y");
         assert_eq!(strip_ansi("Thinking...[13;5u[57442;1:3u 当前复现不了"),
-                   "Thinking... 当前复现不了");
-        assert_eq!(strip_ansi("x [13;5u y"), "x y");
+                   "Thinking...                  当前复现不了");
+        assert_eq!(strip_ansi("x [13;5u y"), "x        y");
         // 代码缩进/对齐空格必须原样保留。
         let code = "    fn main() {\r\n        println!(\"hi\");\r\n    }";
         assert_eq!(

@@ -410,7 +410,7 @@ impl EventListener for SessionListener {
         // 处理 DA 握手，宿主无需代答。应答权统一归 reply_to_queries。
         if let Event::ClipboardStore(_, text) = &event {
             // opencode 等 TUI 的 OSC 52 复制：直接写系统剪贴板。egui Context 线程安全。
-            self.ctx.copy_text(replace_invisible_chars(text));
+            self.ctx.copy_text(sanitize_clipboard_text(text));
         }
         // 后台会话不唤醒 UI：画面反正不可见，切回该页签的那一帧自然会重绘；
         // 页签标题/活动点由基线轮询更新。解析照常（管道不能停读）。
@@ -665,20 +665,57 @@ pub fn replace_invisible_chars(s: &str) -> String {
         .collect()
 }
 
-/// 清理 PTY 输出中的「不可见字节」：孤儿 CSI-u 残片（kitty 键盘协议回显时
-/// ESC 前缀被 ConPTY 吞掉，只剩 `[13;5u`、`[57442;1:3u` 等可见文本）与
-/// 零宽/格式/控制字符，统一替换为单个空格（紧邻空白不重复补）。
-/// 真正的 ESC 转义序列原样保留（颜色/光标移动必须留给 VT parser）。
+/// 文本侧净化：先剥掉真正的 ANSI 转义序列（颜色/光标移动/bracketed paste 包边，
+/// 本就不显示在屏幕上，不留空格），再把孤儿 CSI-u 残片与不可见/控制字符
+/// 按 1:1 换成空格（与 `replace_csi_u_residue_bytes_into` 同规则）。
+/// 复制、粘贴、OSC 52 剪贴板写入统一走这里，保证任何路径都不漏出 `[13;5u` 等字符。
+pub fn sanitize_clipboard_text(s: &str) -> String {
+    let mut no_esc = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while chars.peek().is_some_and(|&b| matches!(b, '\x20'..='\x2f' | '\x30'..='\x3f')) {
+                    chars.next();
+                }
+                if chars.peek().is_some_and(|&b| matches!(b, '\x40'..='\x7e')) {
+                    chars.next();
+                }
+            } else if chars.peek() == Some(&']') {
+                chars.next();
+                while let Some(c2) = chars.next() {
+                    if c2 == '\x07' { break; }
+                    if c2 == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            } else if let Some(&next) = chars.peek() {
+                if next != '[' && next != ']' {
+                    chars.next();
+                }
+            }
+        } else {
+            no_esc.push(c);
+        }
+    }
+    let bytes = no_esc.into_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len());
+    replace_csi_u_residue_bytes_into(&mut cleaned, &bytes);
+    String::from_utf8_lossy(&cleaned).into_owned()
+}
+
+/// 统一净化 PTY/剪贴板文本：真正的 ESC 序列原样保留（颜色/光标移动必须留给 VT
+/// parser），「孤儿 CSI-u 残片」（kitty 键盘协议回显时 ESC 前缀被 ConPTY 吞掉，
+/// 只剩 `[13;5u`、`[57442;1:3u` 等可见文本）按 1:1 逐字节换成空格，
+/// 零宽/格式/控制字符也换成等宽空格，不折叠空白/缩进、不吞掉周围字符。
+/// 这样屏幕所见与复制/粘贴文本的列宽严格一致，不会光标错位。
+///
 /// 结果覆盖写入调用方缓冲（reader 每块复用同一份，不清空就会逐块累积，
 /// 历史字节被反复重解析/重应答 → 子进程收到无穷多条重复应答）。
-fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
+pub fn replace_csi_u_residue_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
     out.clear();
-    let is_hs = |b: u8| matches!(b, b' ' | b'\t');
-    let push_space = |out: &mut Vec<u8>| {
-        if !out.last().is_some_and(|&c| is_hs(c) || c == b'\n') {
-            out.push(b' ');
-        }
-    };
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -722,8 +759,8 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
                 }
             }
         } else if b == b'[' {
-            // 孤儿 CSI-u 探测：`[` + 纯参数(数字/;/:) + `u` → 整段丢弃；
-            // 末尾截断残片 `[57442;1`（有参数但无 u）也丢弃。
+            // 孤儿 CSI-u 探测：`[` + 纯参数(数字/;/:) + `u` → 整段按原长度换成空格；
+            // 末尾截断残片 `[57442;1`（有参数但无 u）同样处理。
             let mut j = i + 1;
             let mut n = 0usize;
             let mut seps = 0usize;
@@ -754,27 +791,20 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
                 out.push(b'[');
                 i += 1;
             } else {
+                out.extend(std::iter::repeat_n(b' ', skip));
                 i += skip;
-                while i < bytes.len() && is_hs(bytes[i]) {
-                    i += 1;
-                }
-                push_space(out);
             }
         } else if b < 0x80 {
             if is_invisible_char(b as char) {
+                out.push(b' ');
                 i += 1;
-                while i < bytes.len() && is_hs(bytes[i]) {
-                    i += 1;
-                }
-                push_space(out);
             } else {
                 out.push(b);
                 i += 1;
             }
         } else {
             // 多字节 UTF-8：只替换完整且不可见的字符；跨块截断的字节原样留
-            // 给 VT parser（它自己处理跨块 UTF-8 拼合）。
-            // 取该起始字节对应的完整 UTF-8 字符长度；不完整则原样透传。
+            // 给 VT parser（它自己处理跨块 UTF-8 拼合），按 1 格空格占位。
             let char_len = match b {
                 0xc2..=0xdf => 2,
                 0xe0..=0xef => 3,
@@ -791,11 +821,8 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
             if let Some(c) = ch {
                 let len = c.len_utf8();
                 if is_invisible_char(c) {
+                    out.push(b' ');
                     i += len;
-                    while i < bytes.len() && is_hs(bytes[i]) {
-                        i += 1;
-                    }
-                    push_space(out);
                 } else {
                     out.extend_from_slice(&bytes[i..i + len]);
                     i += len;
@@ -810,9 +837,9 @@ fn strip_orphan_csi_u_bytes_into(out: &mut Vec<u8>, bytes: &[u8]) {
 
 /// 测试用包装：一次性缓冲版本（生产路径走 into 版复用缓冲）。
 #[cfg(test)]
-fn strip_orphan_csi_u_bytes(bytes: &[u8]) -> Vec<u8> {
+fn replace_csi_u_residue_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    strip_orphan_csi_u_bytes_into(&mut out, bytes);
+    replace_csi_u_residue_bytes_into(&mut out, bytes);
     out
 }
 
@@ -1457,7 +1484,7 @@ crate::log_crash("reader-panic", &format!("VT 解析 panic（残留块），会�
                         // `[57442;1:3u` 等无 ESC 前缀的残片会被 VT parser 当字面文本
                         // 渲染成可见乱码。在喂给 parser 前整段清理。
                         let merged: &[u8] = {
-strip_orphan_csi_u_bytes_into(&mut stripped, &merged);
+replace_csi_u_residue_bytes_into(&mut stripped, &merged);
                             &stripped
                         };
                         // ── 分块处理：每次最多 CHUNK_SIZE 字节后释放 term 锁，
@@ -2176,30 +2203,30 @@ assert_eq!(got, vec![(0, 'A'), (1, 'B'), (2, 'C')], "vline0 必须是首行");
         assert_eq!(sanitize("D:\\projects\\PG数据库性能测试\u{202e}"), "D:\\projects\\PG数据库性能测试");
     }
 
-    /// 孤儿 CSI-u 残片替换为单个空格（与 strip_ansi 同规则，字节级）。
+    /// 孤儿 CSI-u 残片按原长度逐字节换成空格（与 strip_ansi 同规则），
+    /// 长度不变 → 屏幕所见与复制/粘贴列宽一致。
     #[test]
-    fn strip_orphan_csi_u_bytes_works() {
-        // 用户实况：多个连续残片 → 单个空格。
-        assert_eq!(
-            strip_orphan_csi_u_bytes(b"[13;5u[57442;1:3u[13;5u[57442;1:3u"),
-            b" "
-        );
-        // 前后有正常文本：残片位置补空格断词。
-        assert_eq!(strip_orphan_csi_u_bytes(b"a[13;5ub"), b"a b");
-        assert_eq!(strip_orphan_csi_u_bytes(b"x[57442;1:3uy"), b"x y");
-        // 末尾截断残片丢弃。
-        assert_eq!(strip_orphan_csi_u_bytes(b"ok[123;45"), b"ok ");
-        // 残片后已有空格不重复补。
-        assert_eq!(strip_orphan_csi_u_bytes(b"T[13;5u X"), b"T X");
+    fn replace_csi_u_residue_bytes_works() {
+        // 用户实况：多段 Ctrl+Enter 与释放事件残片，逐字符等宽替换。
+        let raw = b"[13;5u[57442;1:3u[13;5u[57442;1:3u[13;5u[57442;1";
+        let out = replace_csi_u_residue_bytes(raw);
+        assert_eq!(out, vec![b' '; raw.len()]);
+        // 前后有正常文本：原位置换成等长空格，不吞周围字符。
+        assert_eq!(replace_csi_u_residue_bytes(b"a[13;5ub"), b"a      b");
+        assert_eq!(replace_csi_u_residue_bytes(b"x[57442;1:3uy"), b"x           y");
+        // 末尾截断残片同样按长度替换。
+        assert_eq!(replace_csi_u_residue_bytes(b"ok[123;45"), b"ok       ");
+        // 残片后已有空格也原样保留（1:1 不折叠）。
+        assert_eq!(replace_csi_u_residue_bytes(b"T[13;5u X"), b"T       X");
         // 真正的 ESC 转义序列原样保留。
         let s = b"\x1b[31mred\x1b[0m[13;5u";
-        assert_eq!(strip_orphan_csi_u_bytes(s), b"\x1b[31mred\x1b[0m ");
+        assert_eq!(replace_csi_u_residue_bytes(s), b"\x1b[31mred\x1b[0m      ");
         // 普通文本不受影响。
-        assert_eq!(strip_orphan_csi_u_bytes(b"arr[0] = [1, 2]"), b"arr[0] = [1, 2]");
-        assert_eq!(strip_orphan_csi_u_bytes(b"[abc]"), b"[abc]");
-        assert_eq!(strip_orphan_csi_u_bytes(b"[123"), b"[123");
+        assert_eq!(replace_csi_u_residue_bytes(b"arr[0] = [1, 2]"), b"arr[0] = [1, 2]");
+        assert_eq!(replace_csi_u_residue_bytes(b"[abc]"), b"[abc]");
+        assert_eq!(replace_csi_u_residue_bytes(b"[123"), b"[123");
         // 冒号分隔但无 u 结尾且后接其它字符 → 保留。
-        assert_eq!(strip_orphan_csi_u_bytes(b"a[1:2b"), b"a[1:2b");
+        assert_eq!(replace_csi_u_residue_bytes(b"a[1:2b"), b"a[1:2b");
     }
 
     /// 不可见字符一律换成等宽空格（1:1，不折叠原有空白/缩进）：
@@ -2213,18 +2240,39 @@ assert_eq!(got, vec![(0, 'A'), (1, 'B'), (2, 'C')], "vline0 必须是首行");
         assert_eq!(replace_invisible_chars("    fn main() {\r\n\tlet x = 1;\n}"), "    fn main() {\r\n\tlet x = 1;\n}");
     }
 
-    /// PTY 输出侧：不可见 UTF-8/控制字节统一替换成空格，不折叠空白；
-    /// 真正的 ESC 序列原样留给 VT parser。
+    /// OSC 52 / 复制 / 粘贴统一净化：真正的 ANSI 序列不留空格，
+    /// 孤儿 CSI-u 残片长度不变地换成空格，零宽/控制字符 1:1 换空格。
     #[test]
-    fn strip_orphan_csi_u_bytes_replaces_invisible_utf8() {
-        assert_eq!(strip_orphan_csi_u_bytes("a\u{200b}b".as_bytes()), b"a b");
-        assert_eq!(strip_orphan_csi_u_bytes("a\u{202a}b\u{2066}c".as_bytes()), b"a b c");
-        assert_eq!(strip_orphan_csi_u_bytes("x\u{feff}\u{200b}y".as_bytes()), b"x y");
-        assert_eq!(strip_orphan_csi_u_bytes(b"a\x00b\x07c"), b"a b c");
-        assert_eq!(strip_orphan_csi_u_bytes("    fn main() {\r\n\tlet x = 1;\n}".as_bytes()),
+    fn sanitize_clipboard_text_keeps_width() {
+        let raw = "Warning: MCP servers need attention:[13;5u[57442;1:3u   codegraphcontext: failed: MCP connection closed[13;5u[57442;1:3u Run /mcp to fix.";
+        let out = sanitize_clipboard_text(raw);
+        assert_eq!(out.len(), raw.len());
+        assert!(!out.contains("[13;5u") && !out.contains("[57442;1:3u"));
+        assert!(out.contains("Warning: MCP servers need attention:  "));
+        assert_eq!(sanitize_clipboard_text("\x1b[31mred\x1b[0mtext"), "redtext");
+        assert_eq!(sanitize_clipboard_text("\x1b]52;c;YWJj\x07xyz"), "xyz");
+    }
+
+    /// PTY 输出侧：孤儿 CSI-u 残片、不可见 UTF-8/控制字节统一替换成等宽空格，
+    /// 不折叠空白；真正的 ESC 序列原样留给 VT parser。
+    #[test]
+    fn replace_csi_u_residue_bytes_replaces_invisible_utf8() {
+        assert_eq!(replace_csi_u_residue_bytes("a\u{200b}b".as_bytes()), b"a b");
+        assert_eq!(replace_csi_u_residue_bytes("a\u{202a}b\u{2066}c".as_bytes()), b"a b c");
+        assert_eq!(replace_csi_u_residue_bytes("x\u{feff}\u{200b}y".as_bytes()), b"x  y");
+        assert_eq!(replace_csi_u_residue_bytes(b"a\x00b\x07c"), b"a b c");
+        assert_eq!(replace_csi_u_residue_bytes("    fn main() {\r\n\tlet x = 1;\n}".as_bytes()),
                    "    fn main() {\r\n\tlet x = 1;\n}".as_bytes());
-        assert_eq!(strip_orphan_csi_u_bytes(b"\x1b[31mred\x1b[0m[13;5u"),
-                   b"\x1b[31mred\x1b[0m ");
+        assert_eq!(replace_csi_u_residue_bytes(b"\x1b[31mred\x1b[0m[13;5u"),
+                   b"\x1b[31mred\x1b[0m      ");
+    }
+
+    /// 复用缓冲覆盖写入（历史字节不得累积，见 reader 注释）。
+    #[test]
+    fn replace_csi_u_residue_into_overwrites_reused_buffer() {
+        let mut out = b"old bytes".to_vec();
+        replace_csi_u_residue_bytes_into(&mut out, b"new");
+        assert_eq!(out, b"new");
     }
 
     /// 上游 bug（已在 vendor 版修复）回归：不经 strip 的 push 洪水在第 4096 次
