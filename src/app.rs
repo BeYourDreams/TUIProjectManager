@@ -5940,17 +5940,9 @@ let icon = tab_icon_from_snap(
                             actions.push(TabAction::Activate(i));
                         }
                     }
-                    // 右键页签弹出菜单：复制页签 / 打开目录 / 在 VSCode 打开
+                    // 右键页签弹出菜单：打开目录 / 在 VSCode 打开 / 复制页签
                     // （整块右键都响应）。
                     resp.context_menu(|ui| {
-                        if ui
-                            .button("📋 复制页签")
-                            .on_hover_text("用相同的目录与启动命令再开一个独立页签")
-                            .clicked()
-                        {
-                            actions.push(TabAction::Duplicate(i));
-                            ui.close();
-                        }
                         if ui
                             .button("📂 打开目录")
                             .on_hover_text("在资源管理器中打开该会话目录")
@@ -6030,6 +6022,15 @@ let icon = tab_icon_from_snap(
                                     }
                                 }
                             });
+                        }
+                        ui.separator();
+                        if ui
+                            .button("📋 复制页签")
+                            .on_hover_text("用相同的目录与启动命令再开一个独立页签")
+                            .clicked()
+                        {
+                            actions.push(TabAction::Duplicate(i));
+                            ui.close();
                         }
                     });
                     // × 上悬停 → 小手（其余区域保持普通箭头，暗示可点/可拖）。

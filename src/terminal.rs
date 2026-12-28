@@ -250,7 +250,7 @@ fn copy_selection(
 /// 粘贴换行归一化：Windows 剪贴板是 \r\n，先统一成 \n 再按模式输出。
 /// bracketed（支持转义序列的 TUI/编辑器）：保留 \n，由对端自己处理缩进与多行。
 /// 非 bracketed（普通 shell）：转成 \r，让行纪律逐行执行；先合 \r\n 避免双回车。
-/// 保留代码缩进与对齐空格（残片断词空格由 strip_ansi 负责）。
+/// 连续空格由 [`sanitize_paste_text`] 折叠，这里只管换行。
 fn normalize_paste_newlines(s: &str, bracketed: bool) -> String {
     let lf = s.replace("\r\n", "\n").replace('\r', "\n");
     if bracketed { lf } else { lf.replace('\n', "\r") }
@@ -264,6 +264,31 @@ fn normalize_paste_newlines(s: &str, bracketed: bool) -> String {
 /// 显示宽度与列位置严格一致，复制/粘贴不会光标错位；缩进与普通空白不折叠。
 fn strip_ansi(s: &str) -> String {
     crate::session::sanitize_clipboard_text(s)
+}
+
+/// 粘贴侧：连续空格折叠为一个，消除孤儿 CSI-u 残片/不可见字符换成空格后留下的大段空白。
+/// 只折叠 ASCII 空格，不动 \t/\r/\n（保留行结构与 tab 缩进）。
+fn collapse_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c == ' ' {
+            if !prev_space {
+                out.push(c);
+            }
+            prev_space = true;
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// 粘贴净化链：剥 ANSI/不可见字符换空格 → 连续空格去重 → 换行归一化。
+fn sanitize_paste_text(s: &str, bracketed: bool) -> String {
+    let cleaned = collapse_spaces(&strip_ansi(s));
+    normalize_paste_newlines(&cleaned, bracketed)
 }
 
 /// 从剪贴板读文件绝对路径列表（CF_HDROP，资源管理器 Ctrl+C 复制/剪切的文件）。
@@ -1562,14 +1587,12 @@ egui::Event::Copy => {
                         if !text.is_empty() {
                             // 过滤 ANSI 转义序列：防止终端控制码（kitty 协议响应等）
                             // 被当字面文本插入输入行。
-                            let cleaned = strip_ansi(text);
-                            if cleaned.is_empty() { continue; }
                             let bracketed = sess
                                 .term
                                 .read()
                                 .map(|t| t.mode().contains(TermMode::BRACKETED_PASTE))
                                 .unwrap_or(false);
-                            let cleaned = normalize_paste_newlines(&cleaned, bracketed);
+                            let cleaned = sanitize_paste_text(text, bracketed);
                             if cleaned.is_empty() { continue; }
                             if bracketed {
                                 let mut v = b"\x1b[200~".to_vec();
@@ -2681,8 +2704,21 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0mtext"), "redtext");
     }
 
-    /// 粘贴侧净化链：strip_ansi 把孤儿 CSI-u 残片按原长度换成空格，
-    /// normalize_paste_newlines 只归一换行、保留代码缩进与对齐空格。
+    /// 粘贴侧净化链：孤儿 CSI-u 残片/不可见字符换成空格后，连续空格折叠为一个，
+    /// 消除大段空白；换行按 bracketed 归一。
+    #[test]
+    fn paste_collapses_spaces_and_normalizes_newlines() {
+        let raw = "Warning: MCP servers need attention:[13;5u[57442;1:3u   codegraphcontext: failed: MCP connection closed[13;5u[57442;1:3u Run /mcp to fix.";
+        assert_eq!(
+            sanitize_paste_text(raw, true),
+            "Warning: MCP servers need attention: codegraphcontext: failed: MCP connection closed Run /mcp to fix."
+        );
+        // 行首缩进折叠为单个空格（保留有缩进这一事实，不折叠成 0）。
+        assert_eq!(sanitize_paste_text("a   b\r\n    c\t d", true), "a b\n c\t d");
+        assert_eq!(sanitize_paste_text("a   b\r\n    c", false), "a b\r c");
+        assert_eq!(sanitize_paste_text("\u{200b}\x1b[31m  ", true), " ");
+    }
+
     #[test]
     fn caret_candidate_prefers_small_inverse_run() {
         let inv = || CellSnap {
@@ -2714,7 +2750,7 @@ let term = Arc::new(RwLock::new(Term::new(
         assert_eq!(strip_ansi("Thinking...[13;5u[57442;1:3u 当前复现不了"),
                    "Thinking...                  当前复现不了");
         assert_eq!(strip_ansi("x [13;5u y"), "x        y");
-        // 代码缩进/对齐空格必须原样保留。
+        // 换行归一本身不动空格（折叠在 sanitize_paste_text）。
         let code = "    fn main() {\r\n        println!(\"hi\");\r\n    }";
         assert_eq!(
             normalize_paste_newlines(&strip_ansi(code), true),
