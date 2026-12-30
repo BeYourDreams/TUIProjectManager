@@ -5931,11 +5931,19 @@ let icon = tab_icon_from_snap(
                     // 否则终端里一次误落的回车就能把当前页签切走/关掉。
                     let pos = ui.ctx().pointer_interact_pos();
                     let on_close = pos.is_some_and(|p| close_rect.contains(p));
+                    // 双击 / 三击（egui 把它们都算进 double_clicked）不重复触发：
+                    // 第二次点击若当普通单击处理，会连开两个资源管理器（或连关两个页签）。
+                    let multi = resp.double_clicked_by(egui::PointerButton::Primary);
                     if resp.clicked_by(egui::PointerButton::Primary) {
-                        // 指针按在 × 上 —— 关闭；否则 —— 激活。即便已激活也推送 Activate，
-                        // 让「输出结束」对号在点击当前页签时也能被清除。
+                        // 指针按在 × 上 —— 关闭；别的区域双击 —— 在资源管理器打开目录；
+                        // 单击 —— 激活。即便已激活也推送 Activate，让「输出结束」对号
+                        // 在点击当前页签时也能被清除。
                         if on_close {
-                            actions.push(TabAction::Close(i));
+                            if !multi {
+                                actions.push(TabAction::Close(i));
+                            }
+                        } else if multi {
+                            actions.push(TabAction::OpenDir(i));
                         } else {
                             actions.push(TabAction::Activate(i));
                         }

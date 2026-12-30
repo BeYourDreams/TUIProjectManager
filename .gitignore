@@ -20,3 +20,4 @@
 # 报错，即某次在 PowerShell 里手敲 `> nul` 留下的（PowerShell 只认 $null，
 # 会把 nul 当普通文件名建出真文件）。保留这条兜底，万一再出现不脏工作区。
 /nul
+/.serena
